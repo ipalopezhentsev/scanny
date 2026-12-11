@@ -37,6 +37,7 @@ from .regions import (
     Region,
     View,
     cut_out,
+    explain_score,
 )
 from .sharpness import (
     QUANTISATION,
@@ -2287,6 +2288,7 @@ class CameraWorker(QObject):
                     for number, share in zip(run.history_regions, run.shares)
                 )
                 + f" -> {run.score:.0%}"
+                + explain_score(run.shares, run.objective)
                 + (f", then {move.steps:+d} steps" if move is not None else ", standing here")
             )
         if run.searching != doing and run.searching:
@@ -2471,6 +2473,7 @@ class CameraWorker(QObject):
                     for number, share in zip(run.history_regions, probe.shares)
                 )
                 + f" -> {probe.score:.0%}"
+                + explain_score(probe.shares, run.objective)
                 + (
                     f"; the exposure is {probe.residual:+.2f} EV out, which the "
                     f"shutter could not match"

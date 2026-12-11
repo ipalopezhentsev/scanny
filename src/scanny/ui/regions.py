@@ -112,6 +112,7 @@ __all__ = [
     "combine",
     "cut_out",
     "describe_depth",
+    "explain_score",
     "summarise",
 ]
 
@@ -274,18 +275,62 @@ def average_of_best(readings: Sequence[float], peaks: Sequence[float]) -> float:
     return sum(shares) / len(shares) if shares else 0.0
 
 
+#: The least the worst region is taken to be, as a share of the average:
+#: *worst* climbs the softest region's share, or this much of the average
+#: where the softest region has fallen below it.
+#:
+#: **Without it the worst is nothing almost everywhere, and nothing cannot be
+#: climbed.** A reading is the detail left once the grain is taken off, so a
+#: region well out of focus reads exactly nought -- and where the regions are
+#: further apart in focus than each is deep, one of them is at nought
+#: wherever the lens stands. A real calibration had two corners of a tilted
+#: frame 280 steps apart, each sharp over seventy: the worst region read
+#: nought at every probe, so the best of every walk was nought too, and
+#: nothing is ever under four fifths of nought. Neither the turn back nor the
+#: give-up could fire, and each walk went on to the longest a leg may be: 150
+#: probes, forty of them with every region at nought, a climb up a number that
+#: never moved, and an aperture "opened up" on a tie of nought against nought
+#: that was worse for every region.
+#:
+#: A tenth of the average is nothing to the worst wherever a compromise can be
+#: had -- there the softest region is at half its best or more and this at most
+#: a tenth -- and everything where it cannot: it is the average, scaled, so the
+#: walks turn back, give up and go home on the average, and say on the way
+#: where every region peaks. It goes up whenever any share does, as the worst
+#: does, and it is continuous, so where the softest region rises out of it the
+#: number climbed does not jump.
+_WORST_FLOOR = 0.1
+
+
 def combine(shares: Sequence[float], objective: str = "average") -> float:
     """The regions' shares of their own best, made into the one number climbed.
 
     Both ways of doing it only ever go up when any one share goes up, which
     is what lets :meth:`_Search._past` bound what is still to be found ahead
-    the same way for either. See :data:`OBJECTIVES`.
+    the same way for either. See :data:`OBJECTIVES`. The worst is held off
+    nought by :data:`_WORST_FLOOR`.
     """
     if not shares:
         return 0.0
+    average = float(sum(shares)) / len(shares)
     if objective == "worst":
-        return float(min(shares))
-    return float(sum(shares)) / len(shares)
+        return max(float(min(shares)), _WORST_FLOOR * average)
+    return average
+
+
+def explain_score(shares: Sequence[float], objective: str = "average") -> str:
+    """What to say after the number :func:`combine` made, when it is not what
+    the objective's name suggests: blank, or the average it was a tenth of.
+
+    Without it a probe whose softest region read nought logs ``-> 3%``, which
+    reads as a region at three per cent that is nowhere to be seen.
+    """
+    if objective != "worst" or not shares:
+        return ""
+    average = float(sum(shares)) / len(shares)
+    if _WORST_FLOOR * average <= float(min(shares)):
+        return ""
+    return f" (a tenth of the {average:.0%} average: no region is spared nought here)"
 
 
 @dataclass(frozen=True)
@@ -772,6 +817,16 @@ class CalibrationReport:
                 line += (
                     f"; region {worst.number} gives up most, at {worst.fraction:.0%}"
                 )
+        if worst is not None and worst.fraction is not None and worst.fraction < _WORST_FLOOR:
+            # Nothing a focus position can do about it, and a number that low
+            # says why: the regions are further apart in focus than each is
+            # deep, which is the film's to fix, not the focus's.
+            line += (
+                ". No one focus has every region in it: they are further apart "
+                "in focus than each is deep, so the film wants levelling first"
+            )
+            if self.depths_measured:
+                line += " -- the depths say which way"
         if self.outcome == "lost":
             line += (
                 ". The average was too unsteady to walk by -- integrate more "

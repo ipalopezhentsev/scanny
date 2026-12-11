@@ -55,6 +55,7 @@ from scanny.ui.regions import (  # noqa: E402
     combine,
     cut_out,
     describe_depth,
+    explain_score,
     summarise,
 )
 from scanny.ui.sharpness import measure  # noqa: E402
@@ -453,6 +454,65 @@ def test_the_worst_region_is_the_least_of_the_shares():
     assert combine([0.9, 0.5, 0.7], "worst") == pytest.approx(0.5)
     assert combine([0.9, 0.5, 0.7], "average") == pytest.approx(0.7)
     assert combine([], "worst") == 0.0
+
+
+def test_a_worst_region_at_nought_still_leaves_something_to_climb():
+    """A region well out of focus reads exactly nought, and where one always
+    does the worst is nought everywhere: nothing to climb, and nothing for a
+    walk to turn back from. Under a tenth of the average, the worst is taken
+    to be a tenth of the average -- which is where the regions are, between
+    them, sharpest."""
+    assert combine([0.0, 0.9, 0.6], "worst") == pytest.approx(0.05)
+    assert combine([0.0, 0.3, 0.0], "worst") < combine([0.0, 0.9, 0.6], "worst")
+    assert combine([0.0, 0.0, 0.0], "worst") == 0.0
+
+
+def test_a_worst_held_off_nought_says_so_where_it_is_logged():
+    """``-> 3%`` beside a region at 0% reads as a region nowhere to be seen;
+    the log says what the number is instead. Where the worst region is the
+    number, as it is wherever a compromise can be had, nothing is added."""
+    assert "30% average" in explain_score([0.0, 0.9, 0.0], "worst")
+    assert explain_score([0.9, 0.5, 0.7], "worst") == ""
+    assert explain_score([0.0, 0.9, 0.0], "average") == ""
+
+
+def _clamped_hill(peak: float, width: float, height: float = 1.0):
+    """A region the way the camera reads it: the grain is taken off every
+    reading, so out in the soft stretch it reads exactly nought rather than
+    a tail that never quite gets there, as :func:`_hill` does."""
+    return lambda p: height * max(
+        0.0, (float(np.exp(-((p - peak) / width) ** 2)) - 0.03) / 0.97
+    )
+
+
+def test_regions_too_far_apart_for_any_compromise_do_not_send_the_walks_into_nothing():
+    """A real calibration: two corners of a tilted frame 280 steps apart in
+    focus, each sharp over seventy, aiming for the best worst region. One
+    region or another read nought at every probe, so the worst was nought,
+    and the best of each walk with it -- and nothing is under four fifths of
+    nought. Neither walk turned back until it was the longest a leg may be:
+    151 probes, forty with every region at nought, out and the same forty
+    back. The regions here are fitted to that calibration's readings."""
+    curves = [
+        _clamped_hill(135, 30, 1.83),
+        _clamped_hill(68, 34, 1.50),
+        _clamped_hill(-148, 70, 1.65),
+        _clamped_hill(-33, 70, 1.23),
+        _clamped_hill(33, 40, 1.25),
+    ]
+    run, _optics = _walked(
+        curves, start=10.0, objective="worst", depths=True, hurry=3, slack=6
+    )
+    report = run.report()
+    assert run.probes < 60, run.probes
+    dead = [stage for stage, shares, _c in report.history if max(shares) == 0.0]
+    assert len(dead) <= 2, dead
+    assert report.outcome == "found"
+    # Every region's peak was crossed on the walk across; the one furthest
+    # out may be at its end, which makes it a bound, but none is missing.
+    assert all(one.depth is not None for one in report.results)
+    assert sum(one.edge for one in report.results) <= 1
+    assert "levelling" in report.describe()
 
 
 def test_aiming_for_the_worst_region_sacrifices_none_of_them():
