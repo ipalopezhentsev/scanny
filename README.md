@@ -103,6 +103,7 @@ trusting that number anywhere:
 | `ui/reportfile.py` | A report saved whole as one file, and opened again |
 | `ui/film.py` | The film's shape from the regions' depths -- edges' plane and bulge -- drawn in 3D over the sensor |
 | `ui/regionchart.py` | Every region's sharpness through the search for the compromise, one line each |
+| `ui/alignment.py` | A lens's reflection in a mirror on the platform: its rings, their centre, focus onto them, and which way to tilt |
 | `ui/activity.py` | The activity log: everything said, with the time, in a window and a file |
 | `ui/navigator.py` | The whole frame, with the magnified view marked on it and draggable |
 | `ui/orientation.py` | Turning, mirroring and inverting the picture on its way to the screen |
@@ -1830,6 +1831,94 @@ and why anything stopped. The same lines are written to `activity.log` in the
 program's data folder, so they are there after the window or the program is
 closed.
 
+## Squaring the platform with a mirror
+
+A film holder that is not parallel to the sensor puts one edge of the frame
+out of focus whatever the focus is set to. The old way to check is a mirror
+laid on the platform where the film goes: the camera sees its own lens in it,
+and the platform is square when the lens's reflection sits in the middle of
+the frame. **Align with a mirror** does the looking: it finds the reflection,
+marks its centre and the frame's on the live view, says which sides of the
+platform to lower or raise, and turns green when the two centres are close
+enough.
+
+### Finding the reflection
+
+A lens seen face on is a set of circles with one centre: the filter thread,
+the front element's rim, the barrel's ridges, the aperture. Nothing else in
+front of a copy stand looks like that. `ui/alignment.py` finds them without
+OpenCV, on the green channel of the frame shrunk to about 330 pixels across:
+
+- Every pixel on a strong edge votes along its gradient line, both ways.
+  Circles' edges all point at their centre, so the votes pile up there;
+  straight edges smear theirs along a line. The few highest piles are the
+  candidates.
+- Round each candidate the edge energy is split into the part pointing at
+  it and the part across that, ring by ring. Grain points both ways equally
+  and cancels; a ring about the candidate shows up as a peak.
+- A peak only counts if it goes round: its edges point at the centre in at
+  least 60% of the 36 sectors of it that are on the picture, and at least a
+  quarter of it is on the picture at all. Two rings that go round are a lens.
+  A lone disc, a texture or a picture of a room is not.
+- The centre is then the least-squares meeting point of the gradient lines
+  of the pixels on those rings, reweighted three times to drop the stragglers.
+  Only pixels whose opposite number across the centre is also on the picture
+  take part: a reflection cut off at the frame's edge would otherwise pull
+  the centre towards the half that is still there.
+
+On test pictures that are blurred, grainy, JPEG'd and cluttered with
+lettering and blocks the centre comes out within a third of a pixel of the
+truth. With the platform badly out and most of every ring off the frame's
+edge it is still within 0.4 px. A first look takes 65-110 ms. After that each
+look starts from where the reflection was last seen and takes about 20 ms. On
+a D750 looking at its own lens in a mirror, 49 looks in a row put the centre
+within 0.05% of the frame's height of each other.
+
+### Focusing on it
+
+The reflection of the lens is twice as far away as the mirror, so focus set
+for the film is not focus for the reflection. The rings are sharpest at the
+reflection's focus, so the search drives focus to the best ring score, in
+the coarse, medium and fine increments set under **Focus**:
+
+- One look where focus is. If no rings are in sight, it sweeps the travel in
+  coarse steps, one way and then the other, until it sees some and has gone
+  past the best.
+- Then it closes in, medium steps over the coarse step either side of the
+  best, then fine steps over the medium step either side. Every stretch is
+  walked upward, after a move down by one more step to take up the play, so
+  the readings along it are comparable. A walk stops once it is past the best
+  and falling.
+- Last, it goes to the best position the same way, from below.
+
+On the D750 with the reflection already in sight that was 20 looks and ten
+seconds. **Focus again** sweeps the whole travel even if rings are in sight,
+for when the first search settled on something else. Driving focus or
+autofocusing, magnifying, switching the exposure preview or taking a picture
+stops the search but not the alignment:
+the rings are still followed wherever the lens is left. A fine tune or a
+calibration stops the alignment altogether. Live view going off in the middle
+is started again, as for a calibration.
+
+### Which way to tilt it
+
+Tilting the mirror by an angle turns its reflection by twice that, so the
+reflection slides off centre towards the platform's higher side. The advice
+says which sides to lower, or which opposite sides to raise. Raising a side
+moves the reflection towards it. The directions are the screen's, through
+whatever rotation and mirroring the view has, so "the left of the picture"
+means the left of what you are looking at.
+
+**Square within** sets how close counts as square, as a share of the frame's
+height, half a per cent to start with. Within that, the tolerance circle on
+the live view fills green and so does the panel. Before then an orange
+arrow points from the reflection's centre to the frame's.
+
+Rings at different depths in the lens only share a centre when the mirror is
+square. Tilted, the deeper ones shift against the front ones, so the centre
+found off square is an average of them. It still moves the right way, and
+all of them meet as the platform comes square.
+
 ## How the click gestures fit together
 
 | Gesture | Action |
@@ -2242,6 +2331,14 @@ Switched off, the camera's own names are kept, and a collision is decorated
   press Stop. **Save report...** in the report keeps the whole of it as one
   `.focusreport` file, and **File > Open focus report** (Ctrl+O) opens one
   again in a window of its own.
+- **Align with a mirror** squares the platform: lay a mirror where the film
+  goes and start it with live view running. It goes to the whole frame,
+  focuses on the lens's reflection, then marks the reflection's centre and
+  the frame's and says which sides of the platform to lower or raise. The
+  panel and the circle round the frame's centre turn green once the two are
+  within **Square within** of each other. **Focus again** searches the whole
+  focus travel for the reflection if the first search missed it. See
+  [Squaring the platform with a mirror](#squaring-the-platform-with-a-mirror).
 - The status bar shows the live-view frame size and the rate it is arriving at
   (about 44fps, or 44/N while integrating N frames). It drops to 16fps when
   the view is magnified past 4.7x, which is the camera and not the connection.

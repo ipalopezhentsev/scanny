@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+import math
+from dataclasses import dataclass
+
+from PySide6.QtCore import QEvent, QLineF, QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from ..camera.nikon import LiveViewFrame
+from .alignment import Sighting
 from .orientation import Orientation
 
-__all__ = ["LiveViewWidget"]
+__all__ = ["AlignmentMarks", "LiveViewWidget"]
 
 _BACKDROP = QColor(24, 24, 27)
 _AF_IDLE = QColor(235, 235, 235)
@@ -27,6 +31,33 @@ _LIGHT_INK = QColor(250, 250, 252)
 
 #: How big the number tag on a region is, in pixels on screen.
 _TAG = 16
+
+#: The mirror alignment's marks: the frame's centre it is aimed at, and the
+#: reflection's rings while they are off it -- and all of it green once the
+#: two agree.
+_ALIGN_TARGET = QColor(255, 255, 255, 170)
+_ALIGN_OFF = QColor(250, 150, 60)
+_ALIGN_ON = QColor(80, 220, 120)
+_HALO = QColor(0, 0, 0, 150)
+
+
+@dataclass(frozen=True)
+class AlignmentMarks:
+    """What the mirror alignment draws on the picture.
+
+    The sighting is a place on the sensor and the tolerance a share of the
+    frame's height, like everything else kept on the sensor, and both are put
+    on the picture through each frame's own crop as it arrives.
+    """
+
+    #: The last look at the reflection, or None before there has been one.
+    sighting: "Sighting | None"
+    #: How near the frame's centre counts as square, as a share of its height.
+    tolerance: float
+    #: Whether it is square: everything is drawn green.
+    aligned: bool
+    #: A few words for the badge at the top of the picture.
+    badge: str = ""
 
 
 class LiveViewWidget(QWidget):
@@ -134,6 +165,8 @@ class LiveViewWidget(QWidget):
         self._regions: "list[tuple[tuple[float, ...], int, QColor, str, bool]]" = []
         self._focus_state = "idle"
         self._placeholder = "Not connected"
+        # The mirror alignment's marks, while one is running.
+        self._alignment: "AlignmentMarks | None" = None
 
     # -- content -----------------------------------------------------------
 
@@ -227,6 +260,16 @@ class LiveViewWidget(QWidget):
         ]
         self.update()
 
+    def set_alignment(self, marks: "AlignmentMarks | None") -> None:
+        """Draw the mirror alignment's marks, or take them away with None."""
+        if marks != self._alignment:
+            self._alignment = marks
+            self.update()
+
+    @property
+    def alignment(self) -> "AlignmentMarks | None":
+        return self._alignment
+
     def set_focus_state(self, state: str) -> None:
         """One of ``idle``, ``busy`` or ``focused``, which tints the focus box."""
         if state != self._focus_state:
@@ -259,6 +302,8 @@ class LiveViewWidget(QWidget):
             self._draw_measure_area(painter)
         if self._regions:
             self._draw_regions(painter)
+        if self._alignment is not None and self._frame is not None:
+            self._draw_alignment(painter)
         if self._drag_origin is not None and self._drag_current is not None:
             colour = {"measure": _MEASURE, "region": _REGION_DRAG}.get(
                 self._drag_kind, _SELECTION
@@ -295,6 +340,132 @@ class LiveViewWidget(QWidget):
             painter.setPen(_ink_for(colour))
             painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, str(number))
         painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_alignment(self, painter: QPainter) -> None:
+        """The frame's centre, the reflection's rings, and the way between.
+
+        The centre is a crosshair right across the picture with the
+        tolerance drawn round it, so that how far is near enough can be seen
+        as well as read. The rings are drawn where they were found, which
+        says the right thing was found; their centre is marked; and an arrow
+        runs from it to the frame's centre -- the way the reflection has to
+        go, which is the one thing about this that cannot be got backwards.
+        """
+        marks, frame = self._alignment, self._frame
+        assert marks is not None and frame is not None
+        painter.save()
+        painter.setClipRect(self._target)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        colour = _ALIGN_ON if marks.aligned else _ALIGN_OFF
+        centre = self._on_sensor(0.5, 0.5)
+        unit = self._height_on_screen()
+
+        # The crosshair, edge to edge through the frame's centre.
+        painter.setPen(QPen(_ALIGN_ON if marks.aligned else _ALIGN_TARGET, 1,
+                            Qt.PenStyle.DashLine))
+        for one, other in (((0.5, 0.0), (0.5, 1.0)), ((0.0, 0.5), (1.0, 0.5))):
+            painter.drawLine(QLineF(self._on_sensor(*one), self._on_sensor(*other)))
+        near = max(3.0, marks.tolerance * unit)
+        painter.setPen(QPen(_ALIGN_ON if marks.aligned else _ALIGN_TARGET, 1.5))
+        if marks.aligned:
+            painter.setBrush(QColor(_ALIGN_ON.red(), _ALIGN_ON.green(), _ALIGN_ON.blue(), 70))
+        painter.drawEllipse(centre, near, near)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        sighting = marks.sighting
+        if sighting is not None and sighting.found:
+            middle = self._on_sensor(sighting.x, sighting.y)
+            for radius in sighting.radii:
+                r = radius * unit
+                painter.setPen(QPen(_HALO, 3.5))
+                painter.drawEllipse(middle, r, r)
+                painter.setPen(QPen(colour, 1.5))
+                painter.drawEllipse(middle, r, r)
+            arm = 9.0
+            for pen in (QPen(_HALO, 4), QPen(colour, 2)):
+                painter.setPen(pen)
+                painter.drawLine(QLineF(middle.x() - arm, middle.y(), middle.x() + arm, middle.y()))
+                painter.drawLine(QLineF(middle.x(), middle.y() - arm, middle.x(), middle.y() + arm))
+            if not marks.aligned:
+                self._draw_arrow(painter, middle, centre, colour)
+        if marks.badge:
+            self._draw_badge(painter, marks.badge, colour if sighting is not None
+                             and sighting.found else QColor(200, 200, 205))
+        painter.restore()
+
+    def _draw_arrow(
+        self, painter: QPainter, start: QPointF, end: QPointF, colour: QColor
+    ) -> None:
+        """A line from *start* with a head at *end*, if there is room for one."""
+        line = QLineF(start, end)
+        if line.length() < 14:
+            return
+        angle = math.atan2(end.y() - start.y(), end.x() - start.x())
+        head = 12.0
+        tips = QPolygonF(
+            [
+                end,
+                QPointF(
+                    end.x() - head * math.cos(angle - 0.45),
+                    end.y() - head * math.sin(angle - 0.45),
+                ),
+                QPointF(
+                    end.x() - head * math.cos(angle + 0.45),
+                    end.y() - head * math.sin(angle + 0.45),
+                ),
+            ]
+        )
+        for pen, brush in ((QPen(_HALO, 5), _HALO), (QPen(colour, 2.5), colour)):
+            painter.setPen(pen)
+            painter.drawLine(line)
+            painter.setBrush(brush)
+            painter.drawPolygon(tips)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_badge(self, painter: QPainter, text: str, colour: QColor) -> None:
+        """A few words at the top of the picture, on a tag of *colour*."""
+        font = QFont(painter.font())
+        font.setPointSizeF(max(10.0, font.pointSizeF() * 1.25))
+        font.setBold(True)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        width = metrics.horizontalAdvance(text) + 20
+        height = metrics.height() + 8
+        tag = QRectF(
+            self._target.center().x() - width / 2, self._target.top() + 10, width, height
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(colour.red(), colour.green(), colour.blue(), 225))
+        painter.drawRoundedRect(tag, 6, 6)
+        painter.setPen(_ink_for(colour))
+        painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _on_sensor(self, fx: float, fy: float) -> QPointF:
+        """A place on the sensor, in fractions of the whole frame, on the widget.
+
+        Through this frame's crop and then the view's turning, so that it is
+        right at any magnification and however the picture is shown -- and
+        in floating point, since a ring's centre is worth more than a pixel.
+        """
+        assert self._frame is not None
+        left, top, width, height = self._frame.crop_normalised
+        vx, vy = self._orientation.to_view(
+            (fx - left) / (width or 1.0), (fy - top) / (height or 1.0)
+        )
+        return QPointF(
+            self._target.x() + vx * self._target.width(),
+            self._target.y() + vy * self._target.height(),
+        )
+
+    def _height_on_screen(self) -> float:
+        """How many pixels on the widget the frame's whole height would take."""
+        assert self._frame is not None
+        crop_height = self._frame.crop_normalised[3] or 1.0
+        shown = (
+            self._target.width() if self._orientation.swaps_axes else self._target.height()
+        )
+        return shown / crop_height
 
     # -- tooltips ----------------------------------------------------------
 

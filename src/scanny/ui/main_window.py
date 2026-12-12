@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -45,10 +46,11 @@ from PySide6.QtWidgets import (
 
 from ..camera.nikon import NikonCamera, Setting
 from .activity import ActivityLog, ActivityWindow
+from .alignment import DEFAULT_TOLERANCE, TOLERANCE_RANGE, advise
 from .aperture import DEFAULT_STOPS, MOST_STOPS, STOP_NAMES
 from .histogram import HistogramWidget
 from .integration import DEFAULT_FRAMES, MAX_FRAMES, MIN_FRAMES, source_fps
-from .liveview import LiveViewWidget
+from .liveview import AlignmentMarks, LiveViewWidget
 from .naming import DEFAULT_PREFIX, MAX_NUMBER, format_name
 from .navigator import NavigatorWidget
 from .orientation import Orientation
@@ -282,6 +284,11 @@ class MainWindow(QMainWindow):
     #: Naming for downloaded pictures: on, the prefix, and the next number.
     #: Sent whole on every change, since an override may touch any of them.
     requestNaming = Signal(bool, str, int)
+    #: Square the platform with a mirror on it: focus on the reflection in
+    #: the coarse, medium and fine increments, in drive steps, then follow it.
+    requestAlignment = Signal(int, int, int)
+    requestAlignmentRefocus = Signal()
+    requestAlignmentStop = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -337,6 +344,12 @@ class MainWindow(QMainWindow):
         # built, because the window opens at the shape of a frame and a rig
         # mounted on its side is showing a portrait one.
         self._orientation = self._stored_orientation()
+        # The mirror alignment: whether it runs, its last look at the
+        # reflection, and what its focus search says it is doing ("" once it
+        # is following the rings rather than focusing on them).
+        self._aligning = False
+        self._sighting = None
+        self._align_progress = ""
 
         self._build_ui()
         self._restore_geometry()
@@ -563,6 +576,7 @@ class MainWindow(QMainWindow):
         column.addWidget(self._build_view_box())
         column.addWidget(self._build_focus_box())
         column.addWidget(self._build_regions_box())
+        column.addWidget(self._build_alignment_box())
         column.addWidget(self._build_exposure_box())
         column.addWidget(self._build_capture_box())
         column.addStretch(1)
@@ -817,6 +831,8 @@ class MainWindow(QMainWindow):
         # ticking it here cannot come back round as another request.
         self.invert_action.setChecked(orientation.inverted)
         self.orientation_label.setText(orientation.describe())
+        # Its advice is in the picture's directions, so it is said again.
+        self._show_alignment()
 
     def _on_deduplicate_changed(self, enabled: bool) -> None:
         QSettings().setValue("liveview/deduplicate", enabled)
@@ -1399,6 +1415,195 @@ class MainWindow(QMainWindow):
 
         self._show_regions()
         return box
+
+    # -- squaring the platform with a mirror ------------------------------
+
+    def _build_alignment_box(self) -> QGroupBox:
+        """Squaring the platform to the sensor, with a mirror lying on it.
+
+        Calibrating the focus regions says how the film leans once it is
+        there; this is for before that, and for the platform itself: a mirror
+        on it shows the camera its own lens, centred in the frame only when
+        the two are square. See :mod:`scanny.ui.alignment`.
+        """
+        box = QGroupBox("Mirror alignment")
+        column = QVBoxLayout(box)
+        column.setSpacing(4)
+
+        hint = WrappedLabel(
+            "Lay a mirror face up on the platform, under the lens, and start. "
+            "The lens's reflection is found, focused on and followed: tilt the "
+            "platform until its centre is the frame's, and the marks go green."
+        )
+        hint.setStyleSheet("color: #888; font-size: 11px;")
+        column.addWidget(hint)
+
+        self.align_result = WrappedLabel("")
+        self.align_result.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.align_result.setToolTip(
+            "How far the centre of the lens's reflection is from the centre of "
+            "the frame, as a share of the frame's height."
+        )
+        column.addWidget(self.align_result)
+
+        self.align_action = WrappedLabel("")
+        self.align_action.setToolTip(
+            "A tilted mirror sends the lens's axis back off to one side, and the "
+            "reflection slides towards whichever side of the platform is "
+            "higher -- so that side wants lowering, or the one across from it "
+            "raising. Sides are named as the picture on screen shows them, "
+            "turned and mirrored the way the view is: if the view is mirrored, "
+            "the platform's sides are the other way round from how they look "
+            "standing over it.\n\n"
+            "The arrow on the picture is the way the reflection has to go."
+        )
+        column.addWidget(self.align_action)
+
+        self.align_progress = WrappedLabel("")
+        self.align_progress.setStyleSheet("color: #888; font-size: 11px;")
+        self.align_progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column.addWidget(self.align_progress)
+
+        near = QHBoxLayout()
+        near.setContentsMargins(0, 0, 0, 0)
+        near.addWidget(QLabel("Square within"))
+        self.align_tolerance = QDoubleSpinBox()
+        low, high = TOLERANCE_RANGE
+        self.align_tolerance.setRange(100 * low, 100 * high)
+        self.align_tolerance.setDecimals(2)
+        self.align_tolerance.setSingleStep(0.05)
+        self.align_tolerance.setSuffix("% of the height")
+        self.align_tolerance.setValue(self._stored_tolerance())
+        self.align_tolerance.setToolTip(
+            "How near the frame's centre the reflection's has to be to count "
+            "as square, as a share of the frame's height.\n\n"
+            "Half a per cent is a tenth of a millimetre on a full-frame "
+            "sensor. Working near life size, that leaves one edge of a frame "
+            "of film a few hundredths of a millimetre higher than the other "
+            "-- a small part of the depth of field at any aperture worth "
+            "using. The centre itself is found to a few hundredths of a per "
+            "cent, so a tighter setting is there to be had."
+        )
+        self.align_tolerance.valueChanged.connect(self._on_tolerance_changed)
+        self.align_tolerance.editingFinished.connect(self.view.setFocus)
+        near.addWidget(self.align_tolerance, 1)
+        column.addLayout(near)
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
+        self.align_button = QPushButton("Align with a mirror")
+        self.align_button.setToolTip(
+            "Goes to the whole frame, finds the lens's reflection -- a set of "
+            "concentric rings -- and walks focus to where they are sharpest: "
+            "the reflection is twice as far away as the mirror, so focus set "
+            "for the film shows it soft. Then follows it, a few times a "
+            "second, while you tilt the platform: its centre and the frame's "
+            "are both marked on the picture, with an arrow the way it has to "
+            "go. Focus is left on the reflection."
+        )
+        self.align_button.clicked.connect(self._toggle_alignment)
+        buttons.addWidget(self.align_button, 1)
+        self.align_refocus_button = QPushButton("Focus again")
+        self.align_refocus_button.setToolTip(
+            "Look for the reflection's focus again, across the lens's whole "
+            "travel -- for when the mirror or the platform has been moved a "
+            "long way."
+        )
+        self.align_refocus_button.clicked.connect(self.requestAlignmentRefocus)
+        buttons.addWidget(self.align_refocus_button)
+        column.addLayout(buttons)
+
+        self._show_alignment()
+        return box
+
+    @staticmethod
+    def _stored_tolerance() -> float:
+        """The tolerance left set last time, in per cent of the height."""
+        low, high = TOLERANCE_RANGE
+        try:
+            value = float(QSettings().value("alignment/tolerance", 100 * DEFAULT_TOLERANCE))
+        except (TypeError, ValueError):
+            return 100 * DEFAULT_TOLERANCE
+        return value if 100 * low <= value <= 100 * high else 100 * DEFAULT_TOLERANCE
+
+    def _on_tolerance_changed(self, value: float) -> None:
+        QSettings().setValue("alignment/tolerance", float(value))
+        self._show_alignment()
+
+    def _toggle_alignment(self) -> None:
+        if self._aligning:
+            self.requestAlignmentStop.emit()
+            return
+        self.requestAlignment.emit(
+            self._focus_steps["coarse"].value(),
+            self._focus_steps["medium"].value(),
+            self._focus_steps["fine"].value(),
+        )
+
+    @Slot(bool)
+    def _on_alignment_changed(self, running: bool) -> None:
+        self._aligning = running
+        self._sighting = None
+        if not running:
+            self._align_progress = ""
+        self._show_alignment()
+
+    @Slot(object)
+    def _on_alignment_seen(self, sighting) -> None:
+        self._sighting = sighting
+        self._show_alignment()
+
+    @Slot(str)
+    def _on_alignment_progress(self, text: str) -> None:
+        self._align_progress = text
+        self._show_alignment()
+
+    def _show_alignment(self) -> None:
+        """Say where the reflection is and what to do, here and on the picture."""
+        running = self._aligning
+        self.align_button.setText("Stop alignment" if running else "Align with a mirror")
+        self.align_refocus_button.setEnabled(running and not self._align_progress)
+        if not running:
+            for label in (self.align_result, self.align_action, self.align_progress):
+                label.setText("")
+            self.align_result.setStyleSheet("")
+            self.view.set_alignment(None)
+            return
+        tolerance = self.align_tolerance.value() / 100.0
+        sighting = self._sighting
+        advice = advise(sighting, tolerance, self._orientation)
+        focusing = bool(self._align_progress)
+        if sighting is None:
+            headline = "Looking for the reflection..."
+        else:
+            headline = advice.headline
+        found = sighting is not None and sighting.found
+        # Colours that carry their own ink, so they read the same in a light
+        # theme and a dark one.
+        if advice.aligned:
+            style = (
+                "background: #2e9e4f; color: white; font-weight: 600; "
+                "padding: 4px; border-radius: 4px;"
+            )
+        elif found:
+            style = (
+                "background: #e8962e; color: #141418; font-weight: 600; "
+                "padding: 4px; border-radius: 4px;"
+            )
+        else:
+            style = "color: #888; font-weight: 600;"
+        self.align_result.setStyleSheet(style)
+        self.align_result.setText(headline)
+        self.align_action.setText("" if focusing and not found else advice.action)
+        self.align_progress.setText(
+            f"Focusing on the reflection -- {self._align_progress}" if focusing else ""
+        )
+        badge = headline
+        if focusing:
+            badge = "Focusing on the reflection" + (f" -- {headline}" if found else "...")
+        self.view.set_alignment(
+            AlignmentMarks(sighting, tolerance, advice.aligned, badge)
+        )
 
     # -- drawing and showing them ------------------------------------------
 
@@ -2251,6 +2456,9 @@ class MainWindow(QMainWindow):
         self.requestCalibrationCancel.connect(self.worker.cancel_calibration)
         self.requestDriveFocus.connect(self.worker.drive_focus)
         self.requestNaming.connect(self.worker.set_naming)
+        self.requestAlignment.connect(self.worker.start_alignment)
+        self.requestAlignmentRefocus.connect(self.worker.refocus_alignment)
+        self.requestAlignmentStop.connect(self.worker.stop_alignment)
 
         self.worker.connected.connect(self._on_connected)
         self.worker.disconnected.connect(self._on_disconnected)
@@ -2267,6 +2475,9 @@ class MainWindow(QMainWindow):
         self.worker.calibrationChanged.connect(self._on_calibration_changed)
         self.worker.calibrationProgress.connect(self._on_calibration_progress)
         self.worker.calibrationProbe.connect(self._on_calibration_probe)
+        self.worker.alignmentChanged.connect(self._on_alignment_changed)
+        self.worker.alignmentSeen.connect(self._on_alignment_seen)
+        self.worker.alignmentProgress.connect(self._on_alignment_progress)
         self.worker.exposurePreviewChanged.connect(self._on_exposure_preview)
         self.worker.saveToCardChanged.connect(self._on_save_to_card)
         self.worker.shutterDelaysAvailable.connect(self._on_shutter_delays)

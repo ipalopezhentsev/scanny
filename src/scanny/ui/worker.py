@@ -23,6 +23,7 @@ from PySide6.QtGui import QImage
 from ..camera.nikon import CameraError, LiveViewFrame, NikonCamera
 from ..wpd.device import MtpError, WpdCommandError
 from .activity import stamped
+from .alignment import FocusSearch, Result, Sighting, find_rings
 from .aperture import STOP_NAMES, Ladder
 from .aperture import Next as ApertureNext
 from .hunt import FineTune
@@ -214,6 +215,41 @@ _APERTURE_FRESH = 8
 _VIEW_PATIENCE = 2.0
 _FRAME_TIME = 0.1
 
+#: How often the mirror alignment looks for the reflection while it follows
+#: it, in seconds. A look costs about twenty milliseconds of this thread when
+#: the rings are near where they were last time and a tenth of a second when
+#: they have to be found afresh -- between frames, so it is frames it costs.
+#: Five a second keeps up with a hand on a levelling screw.
+_ALIGN_EVERY = 0.2
+
+#: How many redrawn frames each look of the alignment's focus search is the
+#: average of. A few: the rings are found as easily in one frame as in many,
+#: but the search compares one look's sharpness with the next, and grain on
+#: a single frame moves that number about.
+_ALIGN_FRAMES = 4
+
+
+class _Aligning:
+    """A mirror alignment under way: the focus search, then following.
+
+    *search* is the walk to the reflection's focus while there is one, and
+    None once the lens stands on it -- or was taken by hand -- and the rings
+    are only being followed as the platform is tilted.
+    """
+
+    def __init__(self, increments: "tuple[int, int, int]") -> None:
+        self.increments = increments
+        self.search: "FocusSearch | None" = FocusSearch(*increments)
+        #: Whether the drive of the search's current move has been made and
+        #: what the body said, when live view went off before it was looked
+        #: at: the look is taken again, the drive is not.
+        self.driven: "bool | None" = None
+        #: When the picture was last looked at, by monotonic clock.
+        self.looked_at = 0.0
+        #: Where the rings were last seen, as the view and the picture's
+        #: pixels: where the next look starts. See find_rings.
+        self.near: "tuple[tuple, float, float] | None" = None
+
 
 class CameraWorker(QObject):
     """Owns the camera connection and serialises all access to it."""
@@ -248,6 +284,13 @@ class CameraWorker(QObject):
     #: regions by number, what the search was doing, each one's share of its
     #: best, and the number made of them.
     calibrationProbe = Signal(object, str, object, float)
+    #: Whether a mirror alignment is running; what each look at the
+    #: reflection made of it, a :class:`scanny.ui.alignment.Sighting` or None
+    #: when there is nothing to show; and what the focus search is doing, or
+    #: "" once it is done.
+    alignmentChanged = Signal(bool)
+    alignmentSeen = Signal(object)
+    alignmentProgress = Signal(str)
     #: A line for the activity log: what is going on in more detail than the
     #: status bar holds, and everything that went wrong, with the camera's
     #: own words for it. See scanny.ui.activity.
@@ -335,6 +378,8 @@ class CameraWorker(QObject):
         # When the lens was last driven or autofocused, by monotonic clock,
         # for saying how long after that each calibration reading was taken.
         self._moved_at: "float | None" = None
+        # Squaring the platform with a mirror on it; see scanny.ui.alignment.
+        self._alignment: "_Aligning | None" = None
         self.status.connect(lambda text: self._hear(text, "status"))
         self.failed.connect(lambda text: self._hear(text, "error"))
         self.log.connect(lambda text: self._hear(text, ""))
@@ -510,6 +555,7 @@ class CameraWorker(QObject):
 
     @Slot()
     def disconnect_camera(self) -> None:
+        self._end_alignment()
         self._cancel_hunt("")
         self._stop_timer()
         # A disconnect is always asked for -- by Reconnect, or by shutdown --
@@ -554,6 +600,7 @@ class CameraWorker(QObject):
 
     @Slot()
     def stop_live_view(self) -> None:
+        self._end_alignment()
         self._cancel_hunt("")
         self._stop_timer()
         if self._camera is not None:
@@ -595,6 +642,11 @@ class CameraWorker(QObject):
             else:
                 self._advance_compromise(camera)
             return
+        if self._alignment is not None and self._alignment.search is not None:
+            # The focus search reads its own frames, one look per call, like
+            # the compromise does; see _advance_alignment.
+            self._advance_alignment(camera)
+            return
         try:
             frame = camera.live_view_frame()
         except (CameraError, MtpError, WpdCommandError):
@@ -608,6 +660,7 @@ class CameraWorker(QObject):
                 ):
                     return
                 self._stop_timer()
+                self._end_alignment()
                 self._cancel_hunt("")
                 camera.stop_live_view()
                 self.liveViewChanged.emit(False)
@@ -666,6 +719,8 @@ class CameraWorker(QObject):
         self.frameReady.emit(frame, image if image is not None else QImage())
         if self._hunt is not None:
             self._advance_hunt(frame, reading, image)
+        if image is not None and self._alignment is not None:
+            self._follow_reflection(frame, image)
 
     def _recover_live_view(self, camera: NikonCamera, why: object = None) -> bool:
         """Start live view again after the body ended it, and put the view back.
@@ -1012,6 +1067,7 @@ class CameraWorker(QObject):
     def drive_focus(self, steps: int) -> None:
         """Move focus manually by a signed number of drive steps."""
         self._cancel_hunt("Focus hunt stopped - you took the focus")
+        self._leave_focus_alone("you took the focus")
         camera = self._require()
         if camera is None:
             return
@@ -1031,6 +1087,7 @@ class CameraWorker(QObject):
     @Slot()
     def autofocus(self) -> None:
         self._cancel_hunt("Focus hunt stopped - the camera's autofocus took over")
+        self._leave_focus_alone("the camera's autofocus took over")
         camera = self._require()
         if camera is None:
             return
@@ -1049,6 +1106,7 @@ class CameraWorker(QObject):
     @Slot(int)
     def set_zoom(self, level: int) -> None:
         self._cancel_hunt("Focus hunt stopped - the view changed")
+        self._leave_focus_alone("the view changed")
         camera = self._require()
         if camera is None:
             return
@@ -1086,6 +1144,7 @@ class CameraWorker(QObject):
         camera = self._require()
         if camera is None:
             return
+        self._leave_focus_alone("the view changed")
         frame = self._current_frame()
         if frame is None or nw <= 0 or nh <= 0:
             return
@@ -1165,6 +1224,7 @@ class CameraWorker(QObject):
         camera = self._require()
         if camera is None:
             return
+        self._leave_focus_alone("the exposure preview was switched")
         camera.set_exposure_preview(enabled)
         self._forget_sharpness()
         self.exposurePreviewChanged.emit(camera.exposure_preview)
@@ -1357,6 +1417,7 @@ class CameraWorker(QObject):
         self._end_calibration(
             "Calibration stopped - fine tuning took over", stopped=True
         )
+        self._end_alignment("Alignment stopped - fine tuning took over")
         step = abs(int(step)) or 1
         self._start_hunt(
             FineTune(step),
@@ -1906,6 +1967,7 @@ class CameraWorker(QObject):
             )
             return
         self._cancel_hunt("")
+        self._end_alignment("Alignment stopped - a calibration took over")
         self._calibration = Calibration(
             self._regions,
             step,
@@ -2814,6 +2876,191 @@ class CameraWorker(QObject):
                 seen.append(pixels)
         return seen
 
+    # -- squaring the platform with a mirror --------------------------------
+
+    @Slot(int, int, int)
+    def start_alignment(self, coarse: int, medium: int, fine: int) -> None:
+        """Find the lens's reflection in a mirror on the platform, and follow it.
+
+        The view goes to the whole frame -- the frame's centre is what the
+        reflection is measured against, and it has to be on the picture --
+        and focus is walked to the reflection in the three increments given,
+        coarse to fine; see :class:`scanny.ui.alignment.FocusSearch`. After
+        that the rings are looked for a few times a second and every look is
+        published, for as long as the alignment runs, while the platform is
+        tilted under them.
+        """
+        camera = self._require()
+        if camera is None:
+            return
+        if not camera.live_view_active:
+            self.failed.emit("Start live view before aligning with a mirror.")
+            return
+        self._end_alignment()
+        # A calibration or a fine tune magnifies and walks the lens, and this
+        # needs the whole frame and the lens to itself.
+        self._cancel_hunt("Focus hunt stopped - aligning with a mirror")
+        if self._zoom_level != 0:
+            try:
+                camera.set_zoom_level(0)
+            except CameraError as exc:
+                self.failed.emit(str(exc))
+                return
+            self._zoom_level = 0
+            self.zoomChanged.emit(0)
+            # What is on screen until the body redraws is the old view.
+            self._last_digest = None
+        increments = tuple(max(1, abs(int(v))) for v in (coarse, medium, fine))
+        self._alignment = _Aligning(increments)  # type: ignore[arg-type]
+        self.alignmentChanged.emit(True)
+        self.alignmentProgress.emit(self._alignment.search.describe())
+        self._log(
+            f"Alignment started: focusing on the reflection in steps of "
+            f"{increments[0]}, {increments[1]} and {increments[2]}"
+        )
+        self.status.emit(
+            "Aligning: looking for the lens's reflection, and focusing on it..."
+        )
+
+    @Slot()
+    def refocus_alignment(self) -> None:
+        """Walk focus to the reflection again, sweeping the whole travel."""
+        run = self._alignment
+        if run is None:
+            return
+        run.search = FocusSearch(*run.increments, sweep=True)
+        run.driven = None
+        self.alignmentProgress.emit(run.search.describe())
+        self.status.emit("Aligning: focusing on the reflection again...")
+
+    @Slot()
+    def stop_alignment(self) -> None:
+        self._end_alignment("Alignment stopped")
+
+    def _end_alignment(self, why: str = "") -> None:
+        """Stop aligning, if it is running. The lens stays where it is."""
+        if self._alignment is None:
+            return
+        self._alignment = None
+        self.alignmentProgress.emit("")
+        self.alignmentSeen.emit(None)
+        self.alignmentChanged.emit(False)
+        if why:
+            self.status.emit(why)
+
+    def _leave_focus_alone(self, why: str) -> None:
+        """Give up the focus search: something else has the lens or the view.
+
+        Not the alignment: the rings are still followed wherever the lens is
+        left, which is what someone focusing by hand on the reflection wants.
+        """
+        run = self._alignment
+        if run is None or run.search is None:
+            return
+        run.search = None
+        run.driven = None
+        self.alignmentProgress.emit("")
+        self.status.emit(
+            f"Alignment: stopped focusing because {why}; the reflection is "
+            "still being followed"
+        )
+
+    def _advance_alignment(self, camera: NikonCamera) -> None:
+        """One move of the focus search: drive, let the picture settle, look.
+
+        One per frame grab, like a probe of the compromise, so that Stop and
+        everything else asked in the meantime lands between two of them.
+        Live view going off in the middle of a look is not the end of it: it
+        is started again and the look taken again, without the drive.
+        """
+        run = self._alignment
+        search = run.search if run is not None else None
+        if search is None:
+            return
+        move = search.move
+        if move is None:
+            self._focused_on_reflection(search)
+            return
+        try:
+            moved = run.driven
+            if moved is None:
+                moved = camera.drive_focus(move.steps) if move.steps else True
+                if move.steps:
+                    self._moved_at = time.monotonic()
+                run.driven = moved
+            result = Result(moved)
+            if move.look and moved:
+                if move.steps:
+                    self._hold_still(camera)
+                frame, image = self._stack_whole(camera, _ALIGN_FRAMES)
+                if frame is None or image is None:
+                    raise CameraError("no picture came from the camera")
+                rings = self._sight(frame, image)
+                result = Result(True, rings.score, rings.found)
+        except (CameraError, MtpError, WpdCommandError) as exc:
+            self._log(f"Alignment look interrupted: {exc}")
+            if self._recover_live_view(camera, exc):
+                return  # the look is taken again next time round
+            self._end_alignment(f"Alignment stopped: {exc}")
+            return
+        run.driven = None
+        following = search.answer(result)
+        self.alignmentProgress.emit(search.describe())
+        if following is None:
+            self._focused_on_reflection(search)
+
+    def _focused_on_reflection(self, search: FocusSearch) -> None:
+        """The search is done: say so, and go on to following the rings."""
+        run = self._alignment
+        if run is not None:
+            run.search = None
+        self.alignmentProgress.emit("")
+        self._log(f"Alignment focus search done: {search.describe()}")
+        self.status.emit(
+            "Aligning: focused on the reflection -- tilt the platform until "
+            "its centre is the frame's"
+            if search.found
+            else "Aligning: no lens reflection was found anywhere in the focus "
+            "travel -- is the mirror under the lens, and the lens in it?"
+        )
+
+    def _stack_whole(
+        self, camera: NikonCamera, frames: int
+    ) -> "tuple[LiveViewFrame | None, QImage | None]":
+        """A stack of *frames* redrawn frames of whatever the view is now."""
+        frame = self._last_frame or camera.live_view_frame()
+        return self._stack_through(camera, View.of(frame, self._zoom_level), frames, 0)
+
+    def _follow_reflection(self, frame: LiveViewFrame, image: QImage) -> None:
+        """Look for the rings in the picture just shown, a few times a second."""
+        run = self._alignment
+        if run is None or run.search is not None:
+            return
+        now = time.monotonic()
+        if now - run.looked_at < _ALIGN_EVERY:
+            return
+        run.looked_at = now
+        self._sight(frame, image)
+
+    def _sight(self, frame: LiveViewFrame, image: QImage):
+        """Find the rings on *image*, publish where they are, and answer them.
+
+        Started from where they were last seen, when that was through the
+        same view: the platform moves them a little at a time.
+        """
+        run = self._alignment
+        view = _view_of(frame)
+        near = None
+        if run is not None and run.near is not None and run.near[0] == view:
+            near = run.near[1:]
+        rings = find_rings(green(image), near=near)
+        if run is not None:
+            run.near = (view, rings.x, rings.y) if rings.found else None
+        self.alignmentSeen.emit(
+            Sighting.of(rings, frame, image.width(), image.height())
+        )
+        return rings
+
     # -- settings ----------------------------------------------------------
 
     @Slot()
@@ -2851,6 +3098,7 @@ class CameraWorker(QObject):
         # focus first, drives the lens. Neither a hunt nor a calibration
         # survives that, and finding out afterwards is worse than being told.
         self._cancel_hunt("Focus hunt stopped - the shutter was released")
+        self._leave_focus_alone("the shutter was released")
         # The wait is the camera's, and nothing arrives while it runs, so say
         # what is being waited for rather than let the window look stuck.
         self.status.emit(self._shutter_message(camera))
