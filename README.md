@@ -104,6 +104,8 @@ trusting that number anywhere:
 | `ui/film.py` | The film's shape from the regions' depths -- edges' plane and bulge -- drawn in 3D over the sensor |
 | `ui/regionchart.py` | Every region's sharpness through the search for the compromise, one line each |
 | `ui/alignment.py` | A lens's reflection in a mirror on the platform: its rings, their centre, focus onto them, and which way to tilt |
+| `ui/knobs.py` | Squaring a platform on three knobs: what each knob does, which to turn and how far, and when the platform is left alone |
+| `ui/knobdial.py` | The knob to turn, drawn with how far and which way |
 | `ui/activity.py` | The activity log: everything said, with the time, in a window and a file |
 | `ui/navigator.py` | The whole frame, with the magnified view marked on it and draggable |
 | `ui/orientation.py` | Turning, mirroring and inverting the picture on its way to the screen |
@@ -1853,26 +1855,54 @@ OpenCV, on the green channel of the frame shrunk to about 330 pixels across:
   Circles' edges all point at their centre, so the votes pile up there;
   straight edges smear theirs along a line. The few highest piles are the
   candidates.
-- Round each candidate the edge energy is split into the part pointing at
-  it and the part across that, ring by ring. Grain points both ways equally
-  and cancels; a ring about the candidate shows up as a peak.
+- Each candidate is then put exactly, the way an eye judges a ring to be
+  centred: by whether it is as far out on one side as on the other. Round
+  the candidate, in each of 36 sectors, the rings make a pattern of edges
+  against the radius. About the rings' own centre the pattern in the
+  opposite sector is the same. From anywhere else it is shifted, by twice
+  the distance off in that direction. The shift is found for all 18
+  opposite pairs, by correlation, and the centre is moved by what they say
+  together, until it stops moving. The search for each shift starts wide
+  (16 analysed pixels) and narrows as the centre closes in. Each side is
+  compared by its shape alone, so a side in shadow counts as much as a lit
+  one.
+- A centre the rounds leave still moving, or one where fewer than 6 of the
+  18 pairs could be compared, is not a centre of rings, whatever seems to go
+  round it. When following, that means the whole picture is looked at
+  afresh.
+- Round the centre the edge energy is split into the part pointing at it
+  and the part across that, ring by ring. Grain points both ways equally
+  and cancels; a ring about the centre shows up as a peak.
 - A peak only counts if it goes round: its edges point at the centre in at
   least 60% of the 36 sectors of it that are on the picture, and at least a
   quarter of it is on the picture at all. Two rings that go round are a lens.
   A lone disc, a texture or a picture of a room is not.
-- The centre is then the least-squares meeting point of the gradient lines
-  of the pixels on those rings, reweighted three times to drop the stragglers.
-  Only pixels whose opposite number across the centre is also on the picture
-  take part: a reflection cut off at the frame's edge would otherwise pull
-  the centre towards the half that is still there.
+
+A lens on a copy stand is usually lit from one side, so one side of every
+ring is bright and the other dim, and the barrel between the rings is ribbed
+and grainy. Two earlier ways of putting the centre both went wrong on that:
+
+- the least-squares meeting point of the lines along the rings' edge
+  gradients, from bands round the rings found from the last centre;
+- then a climb to where the strong edges' distances from the centre bunch
+  most.
+
+Both are ruled by the strongest edges, which are all on the lit side, and
+from a few pixels off, the lit side of every ring lines up nearly as well as
+from the centre. So the followed centre stayed where it was when the
+platform was tilted. The rings were drawn touching the real ones on one side
+and inside them on the other, and once the platform was called square when
+it was not. On 36 saved D750 frames of its own lens, fitting each ring on
+its own put their centres at one place. The climb was 2.6 px from there,
+more than the tolerance. Comparing opposite sides is within 0.1 px and holds
+still to 0.16 px from look to look. On a test lens lit from one side and
+moved up to 3 px a look, it follows within 0.2 px.
 
 On test pictures that are blurred, grainy, JPEG'd and cluttered with
-lettering and blocks the centre comes out within a third of a pixel of the
-truth. With the platform badly out and most of every ring off the frame's
-edge it is still within 0.4 px. A first look takes 65-110 ms. After that each
-look starts from where the reflection was last seen and takes about 20 ms. On
-a D750 looking at its own lens in a mirror, 49 looks in a row put the centre
-within 0.05% of the frame's height of each other.
+lettering and blocks the centre comes out within a twentieth of a pixel of
+the truth. That includes the platform badly out with most of every ring off
+the frame's edge. A first look takes 100-200 ms. After that each look starts
+from where the reflection was last seen and takes 20-40 ms.
 
 ### Focusing on it
 
@@ -1915,9 +1945,117 @@ the live view fills green and so does the panel. Before then an orange
 arrow points from the reflection's centre to the frame's.
 
 Rings at different depths in the lens only share a centre when the mirror is
-square. Tilted, the deeper ones shift against the front ones, so the centre
-found off square is an average of them. It still moves the right way, and
+square. Tilted, the deeper ones shift against the front ones, a pixel or so
+apart when the platform is far out. The centre found is the one that makes
+them, together, most alike side to side. It still moves the right way, and
 all of them meet as the platform comes square.
+
+The rings and their centre are drawn steady, not look by look. Each look is
+a fresh live-view JPEG, and a faint ring goes round in some looks and not
+in others. With the earlier ways of putting the centre, it also hopped by a
+pixel or two between the sets of rings, and the circles jumped and blinked
+while the lens in the picture stood dead still. So while the reflection
+holds still, what is drawn, and what the panel reads, is the mean of up to
+three seconds of looks. Only the rings more than half of those looks found
+are drawn, each at its mean radius. Two looks in a row far from that, or a
+few drifting off it, mean the reflection moved, and the drawing follows at
+once. The knob guide still gets every look as it comes: it judges stillness
+and noise from them.
+
+### Guided by the knobs
+
+A platform standing on three levelling knobs can be squared knob by knob:
+**Guide me through the knobs**, once the alignment has focused on the
+reflection, says which knob to turn, which way and how far, and checks what
+each turn did. Number the knobs 1, 2 and 3 first -- any order, as long as it
+stays the same. Clockwise and anticlockwise are as seen from above.
+
+Turning one knob tilts the platform about the line through the other two, so
+it moves the reflection in a direction and by an amount per turn that are
+that knob's own. So the guide:
+
+- **Finds the knobs** the first time: knob 1, 2 and 3 are each turned
+  clockwise by a set amount, and where that took the reflection is measured.
+  It starts at a whole turn and then asks for as much as moves the
+  reflection about 2% of the frame's height; a turn that hardly moves it is
+  asked for again, and one that loses sight of it is withdrawn -- turn the
+  knob back until the reflection shows -- and found again with half as much.
+  The three are then made to add up to nothing, as three posts of one
+  thread do: raising all three together tilts nothing. Each takes a share of
+  what they are out by, bigger for the knobs that move it more. Planning with
+  knobs that do not add up gets "raise the whole platform" wrong, and with it
+  every way round a knob at its end. On a real board, knobs found 45% out
+  had it as one turn, 1.3 and two. Out by more than half, it says so: a turn
+  was probably miscounted. What the knobs do is kept, in the program's
+  settings, for next time.
+- **Guides**: of every pair of knobs that could bring the reflection to the
+  centre, it picks the pair needing the least turning, and asks for the one
+  that moves it further first, rounded to an eighth of a turn and at most
+  four turns at a time. Each step is worked out afresh from wherever the
+  last left the reflection, and each turn is learned from -- half of what it
+  showed goes into what that knob does -- so the steps get more exact as
+  they go.
+- **Finds them again** when a knob sends the reflection more than 50° away
+  from where it should have gone: the platform has been turned round under
+  the camera. If it was the hand -- the wrong knob, or the wrong way --
+  **Carry on** goes back to the knobs as they were. **Find the knobs again**
+  starts afresh at any time.
+- **Works round a knob at the end of its thread.** If a knob will not turn
+  as far as asked, press **Knob N won't turn further**. Where it stopped is
+  measured, and from then on that knob is not asked to turn that way again.
+  Turning one knob clockwise tilts the platform the same as turning the
+  other two anticlockwise by as much: the only difference is the whole
+  platform ending up higher or lower. So the other two make up for it. The
+  guide counts how far each knob has turned since it stopped, and keeps an
+  eighth of a turn short of that end when it asks for it later. A knob that
+  stops while it is being found is found by turning it the other way. When
+  square is past the knobs' travel, it takes the reflection as near as the
+  travel allows by whatever turns that needs, not just as far toward the
+  centre as a straight line goes. Then it says **The knobs have run out of
+  travel**, which knobs are at their ends, and how many turns past their
+  ends square is. Packing a post up by what that many turns of its knob
+  would raise it brings square within reach. **Forget where the knobs stop** clears it all if a
+  knob turns further after all. Where the knobs stop is kept until the
+  program closes, not in its settings: a knob turned while it is shut would
+  make it wrong.
+
+A turn is measured only once the platform is left alone. A hand on a knob
+presses on the platform: on a real one that swung the reflection 2-4% of the
+frame's height while a whole turn of the knob moved it 1.2-2%; and a hand
+over the mirror hides the rings or makes faint ones of its own. So looks
+whose rings score less than half the usual are not taken, a score jumping by
+more than 15% says a hand is near, and the reflection counts as still only
+when three seconds of looks are level along both axes -- a line through
+them against time has no slope worth the name -- and none is far from the
+rest. The noise this is judged against is each axis's own, from the
+differences between one look and the next, which a slow turn hardly shows
+in: across, the centre of a tilted mirror's reflection wanders by about
+0.25% of the height from look to look, down by 0.1%. A whole turn takes a
+hand two or three grips, with the platform still for two or three seconds
+between them, so a turn counts as done after the reflection has held still
+for seven seconds -- or four and a half once it has gone 85% of the way the
+knob should take it -- or straight away after **Done turning**.
+
+What to do is shown three ways, big enough to read from the knobs:
+
+- **On the picture**, the step in a badge at the top -- blue while a knob is
+  being found, orange while bringing the reflection in, green once square --
+  and a target where the turn should leave the reflection's centre.
+- **A close-up of the centre** in the picture's corner, zoomed to however far
+  off the reflection is: the tolerance circle, the reflection where it last
+  held still and where the latest look put it, the places it has been, the
+  turn asked for as an arrow to its target, and round the rim which way each
+  knob turned each way sends it -- "2↻" where knob 2 clockwise does, "2↺"
+  across from it. A way a knob goes no further is crossed out in red. When
+  the knobs run out of travel, the badge turns red.
+- **The dial** in the panel: the knob with its number, a ring for each whole
+  turn and an arc for the rest, from twelve o'clock with an arrowhead the way
+  to turn. The dial and the turn's words stay up all the while the knob is
+  turned, so how far is there to look up at. Under them it says when the
+  turn is under way, and how long the reflection has held still once you
+  let go.
+
+Everything the guide says goes into the activity log.
 
 ## How the click gestures fit together
 
@@ -2339,6 +2477,9 @@ Switched off, the camera's own names are kept, and a collision is decorated
   within **Square within** of each other. **Focus again** searches the whole
   focus travel for the reflection if the first search missed it. See
   [Squaring the platform with a mirror](#squaring-the-platform-with-a-mirror).
+  For a platform on three knobs, **Guide me through the knobs** says which
+  knob to turn, which way and how far, one turn at a time; see
+  [Guided by the knobs](#guided-by-the-knobs).
 - The status bar shows the live-view frame size and the rate it is arriving at
   (about 44fps, or 44/N while integrating N frames). It drops to 16fps when
   the view is magnified past 4.7x, which is the camera and not the connection.

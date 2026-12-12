@@ -31,18 +31,23 @@ ways, and the centre of concentric rings is where the lines pile up. A
 straight edge spreads its votes along a band instead, and texture scatters
 them, so neither makes a peak.
 
-A peak is only a candidate. What says it is the centre of rings is the
-gradient energy around it split into the part along the radius and the part
-across it. Rings put all of theirs along the radius; grain and clutter put
-as much across as along, so the difference cancels them and leaves the
-rings -- as a profile against the radius with a peak at every ring. Each
-peak then has to go round: the radius it is at is cut into sectors, and only
-a ring that is radial in most of the sectors where it is on the picture
-counts. Two such rings and the picture has concentric rings in it.
+A peak is only a candidate, and the vote puts it no closer than a pixel or
+two. So it is put exactly first, the way an eye judges a ring to be
+centred: by whether it is as far out on one side as on the other. Along
+each radius the rings make a pattern of edges; about their centre the
+pattern along the opposite radius is the same, and from anywhere else it is
+shifted, by twice the distance off in that direction. Each side's pattern
+is compared by its shape alone, so a side in shadow counts as much as a lit
+one -- a lens on a copy stand is usually lit from one side.
 
-The centre is then put exactly: the point nearest, in the least-squares
-sense, to every gradient line through the rings' own edges, the far ones
-weighed less because a small error in their direction moves them more.
+What then says it is the centre of rings is the gradient energy around it
+split into the part along the radius and the part across it. Rings put all
+of theirs along the radius; grain and clutter put as much across as along,
+so the difference cancels them and leaves the rings -- as a profile against
+the radius with a peak at every ring. Each peak then has to go round: the
+radius it is at is cut into sectors, and only a ring that is radial in most
+of the sectors where it is on the picture counts. Two such rings and the
+picture has concentric rings in it.
 
 The same split gives the number focus is walked by: the radial energy in
 excess of the tangential, over the whole picture, divided by the square of
@@ -53,7 +58,7 @@ divided out, as it is in :mod:`scanny.ui.sharpness`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -66,8 +71,10 @@ __all__ = [
     "Result",
     "Rings",
     "Sighting",
+    "Steady",
     "advise",
     "find_rings",
+    "on_screen",
 ]
 
 #: How wide a picture is analysed at, at most. Live view sends 640 across;
@@ -106,14 +113,29 @@ _RINGS = 2
 #: The weakest ring worth considering, against the strongest of them.
 _FAINTEST = 0.08
 
-#: How many rounds of closing in on a candidate, and how many of the
-#: profile's strongest peaks guide it while no ring goes round yet.
-_CLOSING_IN = 3
-_GUIDES = 6
-
-#: How much of the rings' edges has to have its opposite on the picture for
-#: the centre to be put by those parts alone; see _Picture.refine.
-_BALANCED = 0.25
+#: How the centre is put exactly: by how far the rings along each radius
+#: are from the same rings along the opposite one. One side's pattern is
+#: looked for this many analysed pixels either way on the other -- widely at
+#: first, then closer as the centre closes in, each search kept on, a few
+#: rounds at most, until a round moves the centre by less than a quarter of
+#: it.
+_SEARCHES = (16, 6, 3, 2)
+_ROUNDS = 4
+#: The fewest radii two opposite sides have to be seen at together to be
+#: compared, and how alike -- a correlation -- they have to come out to say
+#: anything about where the centre is.
+_OVERLAP = 10
+_ALIKE = 0.2
+#: How many of the pairs of opposite sectors have to be compared, at the
+#: least, for what they say to count. A third: a lens's centre has more --
+#: all eighteen on a test picture, eleven on a D750's frame of a lens well
+#: off square -- while a place somewhere in the clutter round it, where
+#: a few sides happen to look alike, had four.
+_PAIRS = 6
+#: A move this small, in analysed pixels, and the centre is where it is;
+#: and one still this big after all the rounds, and it is nowhere yet.
+_SETTLED = 0.02
+_UNSETTLED = 0.5
 
 
 @dataclass(frozen=True)
@@ -173,21 +195,17 @@ def find_rings(
     best: "tuple | None" = None
 
     def consider(cx: float, cy: float) -> bool:
-        """Close in on the centre near (cx, cy); keep it if it is the best yet.
+        """Put the centre near (cx, cy) exactly; keep it if it is the best yet.
 
         A candidate a few pixels out smears every ring across a band of
-        radii, and a smeared ring does not go round -- so the centre is
-        closed in on by the profile's peaks as well, until it is near
-        enough for the rings to show.
+        radii, and a smeared ring does not go round -- so the centre is put
+        first, and only then is it asked what goes round it.
         """
         nonlocal best
-        for _ in range(_CLOSING_IN):
-            radii, _coverage, peaks = picture.rings_round(cx, cy)
-            guide = radii or peaks[:_GUIDES]
-            if not guide:
-                break
-            cx, cy = picture.refine(cx, cy, guide)
-        radii, coverage, _peaks = picture.rings_round(cx, cy)
+        cx, cy, settled = picture.symmetric(cx, cy)
+        radii, coverage = picture.rings_round(cx, cy)
+        if not settled:
+            radii, coverage = [], []
         score = picture.score(cx, cy, level)
         ranked = (len(radii) >= _RINGS, score)
         if best is None or ranked > best[0]:
@@ -535,6 +553,114 @@ class Sighting:
         return float(np.hypot(*self.offset))
 
 
+# -- holding what is drawn steady -----------------------------------------------
+
+#: How long a still reflection's looks are pooled into what is drawn, in
+#: seconds: long enough to still a look's own wobble, short enough to
+#: follow a knob turned slowly.
+_STEADY_FOR = 3.0
+#: A look this far from what is drawn, as a share of the frame's height, is
+#: the reflection having moved: drawn there at once. A still one's centre
+#: wobbles by a few hundredths of a per cent from look to look, and hops by
+#: 0.4% when a faint ring drops out of a look or comes back -- rings at
+#: different depths in the lens are not quite concentric seen off square.
+_MOVED = 0.006
+#: And the mean of this many latest looks this far from it is a slow move:
+#: more than the hop, which three looks running can all have.
+_CREPT = 0.0045
+_LATEST = 3
+#: Two looks' rings are one ring when their radii are this close, as a share
+#: of the frame's height and of the radius, whichever is more.
+_SAME_RING = (0.006, 0.02)
+
+
+class Steady:
+    """A still reflection's looks pooled into one, for drawing.
+
+    Every look at the reflection puts its centre a pixel or so from the last
+    -- live view is a fresh JPEG each time, with fresh noise in it -- and
+    finds most of its rings but not always the same ones: a faint ring goes
+    round in three looks of four, and the centre hops by a pixel or two
+    whenever it does not. Drawn as they come, the rings jump about and blink
+    while the lens in the picture stands dead still. So what is drawn is the
+    mean of the looks since the reflection last moved, over a few seconds --
+    the mean, which settles between the two places a centre hops between,
+    where a median keeps hopping with them -- and the rings more than half
+    of those looks found, each at its mean radius.
+
+    For drawing only. Anything that judges whether the reflection is still,
+    or how noisy the looks are, wants them as they come.
+    """
+
+    def __init__(self) -> None:
+        self._looks: "list[tuple[float, Sighting]]" = []
+        # A look far from the rest, held back until the next says whether
+        # the reflection moved or that one look was out.
+        self._far: "tuple[float, Sighting] | None" = None
+
+    def reset(self) -> None:
+        self._looks.clear()
+        self._far = None
+
+    def add(self, t: float, sighting: "Sighting | None") -> "Sighting | None":
+        """One look, taken at time *t* in seconds; what to draw now."""
+        if sighting is None or not sighting.found:
+            # Nothing to draw, but one look without the rings -- a hand
+            # passing over -- is no reason to forget the rest.
+            return sighting
+        self._looks = [(t0, s) for t0, s in self._looks if t0 >= t - _STEADY_FOR]
+        if self._looks:
+            drawn = self._pooled([s for _, s in self._looks])
+            if _apart(sighting, drawn) > _MOVED:
+                far, self._far = self._far, (t, sighting)
+                if far is None:
+                    # One look out on its own is just that, until the next.
+                    return replace(drawn, score=sighting.score)
+                # Two running: it moved. From both, if they agree on where.
+                self._far = None
+                together = _apart(sighting, far[1]) <= _MOVED
+                self._looks = [far] if together else []
+        self._far = None
+        self._looks.append((t, sighting))
+        if len(self._looks) > _LATEST:
+            latest = [s for _, s in self._looks[-_LATEST:]]
+            earlier = [s for _, s in self._looks[:-_LATEST]]
+            if _apart(self._pooled(latest), self._pooled(earlier)) > _CREPT:
+                self._looks = self._looks[-_LATEST:]
+        return self._pooled([s for _, s in self._looks], latest=sighting)
+
+    @staticmethod
+    def _pooled(looks: "list[Sighting]", latest: "Sighting | None" = None) -> Sighting:
+        """The looks' mean centre, and the rings most of them found."""
+        last = latest or looks[-1]
+        if len(looks) == 1:
+            return last
+        x = float(np.mean([s.x for s in looks]))
+        y = float(np.mean([s.y for s in looks]))
+        # Every look's radii, smallest first, cut where the gap between one
+        # and the next is too big for the same ring.
+        radii = sorted((r, n) for n, s in enumerate(looks) for r in s.radii)
+        groups: "list[list[tuple[float, int]]]" = []
+        for radius, n in radii:
+            floor, share = _SAME_RING
+            if groups and radius - groups[-1][-1][0] <= max(floor, share * radius):
+                groups[-1].append((radius, n))
+            else:
+                groups.append([(radius, n)])
+        kept = tuple(
+            float(np.mean([r for r, _ in group]))
+            for group in groups
+            if 2 * len({n for _, n in group}) > len(looks)
+        )
+        return Sighting(True, x, y, kept, last.aspect, last.score)
+
+
+def _apart(one: Sighting, other: Sighting) -> float:
+    """How far apart two looks' centres are, as a share of the frame's height."""
+    (ax, ay), (bx, by) = one.offset, other.offset
+    return float(np.hypot(ax - bx, ay - by))
+
+
 @dataclass(frozen=True)
 class Advice:
     """What a sighting means for the platform, in words and a direction."""
@@ -573,7 +699,7 @@ def advise(
             "it -- tilt it until the lens comes into view. There but soft, "
             "focus again on it.",
         )
-    across, down = _on_screen(*sighting.offset, orientation)
+    across, down = on_screen(*sighting.offset, orientation)
     distance = float(np.hypot(across, down))
     off = f"{_percent(distance)} off centre"
     if distance <= tolerance:
@@ -609,7 +735,7 @@ def advise(
     return Advice(False, off, action, (-across / distance, -down / distance))
 
 
-def _on_screen(
+def on_screen(
     across: float, down: float, orientation=None
 ) -> "tuple[float, float]":
     """A direction on the sensor as the same direction on screen.
@@ -653,17 +779,22 @@ class _Picture:
         self.smallest = max(3.0, _SMALLEST * min(self.height, self.width))
         self.largest = _LARGEST * max(self.height, self.width)
 
-    # -- where the centre might be ---------------------------------------
-
-    def candidates(self) -> "list[tuple[float, float]]":
-        """The places most gradient lines pass through, best first."""
+    def _strongest(self) -> np.ndarray:
+        """The strongest edge pixels, as flat indices: the ones that vote."""
         flat = self.energy.ravel()
         count = min(_MOST_VOTERS, max(16, int(_VOTERS * flat.size)))
         if count >= flat.size:
             chosen = np.arange(flat.size)
         else:
             chosen = np.argpartition(flat, -count)[-count:]
-        chosen = chosen[flat[chosen] > 1e-6]
+        return chosen[flat[chosen] > 1e-6]
+
+    # -- where the centre might be ---------------------------------------
+
+    def candidates(self) -> "list[tuple[float, float]]":
+        """The places most gradient lines pass through, best first."""
+        flat = self.energy.ravel()
+        chosen = self._strongest()
         if chosen.size < 16:
             return [(self.width / 2, self.height / 2)]
         ys, xs = np.divmod(chosen, self.width)
@@ -671,7 +802,7 @@ class _Picture:
         nx = (self.gx.ravel()[chosen] / strength).astype(np.float32)
         ny = (self.gy.ravel()[chosen] / strength).astype(np.float32)
         # Into cells of two pixels, a vote every two pixels along each line:
-        # plenty to find a peak by, which refine() then puts exactly. Votes
+        # plenty to find a peak by, which symmetric() then puts exactly. Votes
         # that leave the picture all go to one cell past its end rather than
         # being picked out, which is the slow part of doing it the other way.
         cols, rows = (self.width + 1) // _CELL, (self.height + 1) // _CELL
@@ -719,9 +850,8 @@ class _Picture:
 
     def rings_round(
         self, cx: float, cy: float
-    ) -> "tuple[list[float], list[float], list[float]]":
-        """The rings about (cx, cy) that go round, how far round each goes,
-        and the radii of every peak of the profile, strongest first."""
+    ) -> "tuple[list[float], list[float]]":
+        """The rings about (cx, cy) that go round, and how far round each goes."""
         dx, dy, radius, along, across = self._polar(cx, cy)
         excess = (along - across).ravel()
         bins = np.rint(radius).astype(np.int32).ravel()
@@ -732,10 +862,10 @@ class _Picture:
         profile = _smooth_line(profile / np.maximum(counts, 1.0))
         start = int(np.ceil(self.smallest))
         if start >= top - 2:
-            return [], [], []
+            return [], []
         strongest = float(profile[start:].max(initial=0.0))
         if strongest <= 0.0:
-            return [], [], []
+            return [], []
         inner = profile[start : top - 1]
         before = profile[start - 1 : top - 2]
         after = profile[start + 1 : top]
@@ -782,76 +912,112 @@ class _Picture:
             if share >= _GOES_ROUND:
                 radii.append(r)
                 coverage.append(share)
-        return radii, coverage, [float(index) for index in chosen]
+        return radii, coverage
 
     # -- exactly where ----------------------------------------------------
 
-    def refine(
-        self, cx: float, cy: float, radii: "list[float]"
-    ) -> "tuple[float, float]":
-        """The point nearest every gradient line through the rings' own edges.
+    def symmetric(self, cx: float, cy: float) -> "tuple[float, float, bool]":
+        """The centre near (cx, cy) about which each ring is as far out on one
+        side as on the other, and whether it settled there.
 
-        Each line is weighed by its edge's energy and by how far it is from
-        the centre: an error of a degree in a gradient's direction moves its
-        line by a pixel at sixty pixels out and by nothing at all where it
-        starts. The lines that miss by much -- lettering, clutter on a ring --
-        are let go, a few at a time, as the centre closes in.
+        Along every radius from the centre the rings make a pattern -- this
+        edge so far out, that one a little further -- and about the rings' own
+        centre the pattern is the same along the opposite radius. From a
+        centre off to one side it is nearer on that side and further on the
+        other, by twice the distance off in that direction; so the shift
+        between the two, found for every pair of opposite sectors, says where
+        the centre is, and it is moved there and asked again until it stops.
 
-        **Only the parts of a ring whose opposite part is on the picture too**
-        are used, when there are enough of them. Every edge's direction is a
-        little off, and how far off depends on how the edge lies across the
-        pixel grid -- which is the same at opposite sides of a circle, where
-        the error moves the two lines the opposite ways and cancels. A ring
-        run off the edge of the picture keeps the errors of the arc that is
-        left, and a ring bigger than the frame put the centre most of a pixel
-        out before this; balanced, it is a tenth of that.
+        Each side's pattern is compared by its shape only, whatever its
+        brightness, so the side of a ring in shadow counts as much as the side
+        in the light. That is what the two ways this was done before did not
+        have. Both put the centre where the strongest edges agreed best --
+        where the lines along their gradients met, and later where their
+        distances bunched -- and on a lens lit from one side the strongest
+        edges are all on that side. From a few pixels off, that side of every
+        ring still lines up as well as it does from the centre, so the centre
+        stayed where it was when the platform was tilted, and the rings were
+        drawn touching the real ones on one side and inside them on the
+        other. On a D750's frames of its own lens the climb was out by 2.6
+        pixels where fitting each ring on its own found them; this is within
+        0.1 of that.
+
+        Not settled is a centre the rounds left still moving -- started
+        further off than the widest search reaches, the opposite sides were
+        matched to the wrong rings -- or one nothing could be said about. It
+        is no centre of rings, whatever seems to go round it.
         """
-        radius = np.hypot(self.xs - np.float32(cx), self.ys - np.float32(cy))
-        band = np.zeros(radius.shape, dtype=bool)
-        for r in radii:
-            band |= np.abs(radius - r) <= max(2.0, 0.02 * r)
-        band &= self.energy > 1e-6
-        if band.sum() < 8:
-            return cx, cy
-        opposite_x = np.float32(2 * cx) - self.xs
-        opposite_y = np.float32(2 * cy) - self.ys
-        paired = (
-            (opposite_x >= 1)
-            & (opposite_x <= self.width - 2)
-            & (opposite_y >= 1)
-            & (opposite_y <= self.height - 2)
-        )
-        balanced = band & paired
-        if balanced.sum() >= max(64, _BALANCED * band.sum()):
-            band = balanced
-        px = self.xs[band].astype(np.float64)
-        py = self.ys[band].astype(np.float64)
-        energy = self.energy[band].astype(np.float64)
-        strength = np.sqrt(energy)
-        # The tangent at each edge pixel: across its gradient.
-        tx = -self.gy[band] / strength
-        ty = self.gx[band] / strength
-        dot = tx * px + ty * py
-        for spread in (3.0, 1.5, 0.75):
-            r = np.hypot(px - cx, py - cy)
-            doubt = 0.5**2 + (0.02 * r) ** 2
-            miss = (cx - px) * tx + (cy - py) * ty
-            weight = energy / doubt * np.exp(
-                -0.5 * miss * miss / (spread * spread * doubt)
-            )
-            a = np.array(
-                [
-                    [np.sum(weight * tx * tx), np.sum(weight * tx * ty)],
-                    [np.sum(weight * tx * ty), np.sum(weight * ty * ty)],
-                ]
-            )
-            if np.linalg.cond(a) > 1e8:
+        last = None
+        for search in _SEARCHES:
+            for _ in range(_ROUNDS):
+                off = self._lopsided(cx, cy, search)
+                if off is None:
+                    return cx, cy, last is not None and last < _UNSETTLED
+                cx, cy = cx - off[0], cy - off[1]
+                last = float(np.hypot(*off))
+                if last < max(_SETTLED, search / 4):
+                    break
+            if last < _SETTLED:
                 break
-            b = np.array([np.sum(weight * tx * dot), np.sum(weight * ty * dot)])
-            cx, cy = (float(v) for v in np.linalg.solve(a, b))
-        return cx, cy
+        return cx, cy, last is not None and last < _UNSETTLED
 
-    # -- how sharp --------------------------------------------------------
+    def _lopsided(
+        self, cx: float, cy: float, search: int
+    ) -> "tuple[float, float] | None":
+        """How far (cx, cy) is from the rings' centre, across and down, or
+        None when too few opposite sides could be compared to say."""
+        pattern, seen = self._sides(cx, cy)
+        start = int(np.ceil(self.smallest))
+        half = _SECTORS // 2
+        rows: "list[tuple[float, float]]" = []
+        shifts: "list[float]" = []
+        weights: "list[float]" = []
+        for k in range(half):
+            found = _shift(pattern[k], seen[k], pattern[k + half], seen[k + half], start, search)
+            if found is None:
+                continue
+            shift, alike = found
+            # Sector k's middle direction, as rings_round cuts them.
+            angle = (k + 0.5) / _SECTORS * 2 * np.pi - np.pi
+            rows.append((2 * np.cos(angle), 2 * np.sin(angle)))
+            shifts.append(shift)
+            weights.append(alike)
+        if len(rows) < _PAIRS:
+            return None
+        w = np.array(weights)
+        a = np.array(rows) * w[:, None]
+        if np.linalg.cond(a) > 1e3:
+            # All from one direction: nothing said about the other.
+            return None
+        solution, *_ = np.linalg.lstsq(a, np.array(shifts) * w, rcond=None)
+        return float(solution[0]), float(solution[1])
+
+    def _sides(self, cx: float, cy: float) -> "tuple[np.ndarray, np.ndarray]":
+        """Each sector's pattern against the radius from (cx, cy): the mean
+        gradient along the radius at each pixel's distance, signed, so a
+        dark-to-light edge and a light-to-dark one are told apart -- and
+        which distances the sector has on the picture at all."""
+        dx = self.xs - np.float32(cx)
+        dy = self.ys - np.float32(cy)
+        radius = np.hypot(dx, dy)
+        along = (self.gx * dx + self.gy * dy) / np.maximum(radius, np.float32(1e-6))
+        sector = ((np.arctan2(dy, dx) + np.pi) * (_SECTORS / (2 * np.pi))).astype(np.int64)
+        sector = np.minimum(sector, _SECTORS - 1).ravel()
+        radius = radius.ravel().astype(np.float64)
+        top = int(self.largest) + 2
+        keep = radius < top - 1
+        index = radius[keep].astype(np.int64)
+        share = radius[keep] - index
+        cell = sector[keep] * top + index
+        size = _SECTORS * top
+        value = along.ravel()[keep].astype(np.float64)
+        # Shared between the two nearest distances, so the pattern moves
+        # smoothly as the centre does.
+        total = np.bincount(cell, value * (1 - share), size)
+        total += np.bincount(cell + 1, value * share, size)
+        count = np.bincount(cell, 1 - share, size) + np.bincount(cell + 1, share, size)
+        pattern = (total / np.maximum(count, 1e-9)).reshape(_SECTORS, top)
+        return pattern, (count > 0.5).reshape(_SECTORS, top)
 
     def score(self, cx: float, cy: float, level: float) -> float:
         """Radial gradient energy in excess of tangential, over the level squared."""
@@ -904,3 +1070,51 @@ def _peak_radius(profile: np.ndarray, index: int) -> float:
     if bend >= 0:
         return float(index)
     return float(index) + 0.5 * float(left - right) / float(bend)
+
+
+def _shift(
+    one: np.ndarray,
+    one_seen: np.ndarray,
+    other: np.ndarray,
+    other_seen: np.ndarray,
+    start: int,
+    search: int,
+) -> "tuple[float, float] | None":
+    """How much further out *other*'s pattern is than *one*'s, and how alike
+    they are there: the shift, to a fraction of a bin, at which they
+    correlate best within *search* bins either way. None when they are not
+    seen together over enough of a stretch, or are nowhere alike.
+
+    A correlation of each against its own mean and spread, so that a side
+    in shadow -- the same rings, fainter -- matches its lit opposite as
+    well as two lit sides match each other.
+    """
+    length = len(one)
+    shifts = np.arange(-search, search + 1)
+    here = np.arange(length)
+    there = here[None, :] + shifts[:, None]
+    inside = (here[None, :] >= start) & (there >= 0) & (there < length)
+    there = np.clip(there, 0, length - 1)
+    both = inside & one_seen[None, :] & other_seen[there]
+    count = both.sum(axis=1)
+    a = np.where(both, one[None, :], 0.0)
+    b = np.where(both, other[there], 0.0)
+    many = np.maximum(count, 1)
+    a = np.where(both, a - (a.sum(axis=1) / many)[:, None], 0.0)
+    b = np.where(both, b - (b.sum(axis=1) / many)[:, None], 0.0)
+    spread = np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
+    usable = (count >= _OVERLAP) & (spread > 0)
+    if not usable.any():
+        return None
+    alike = np.full(len(shifts), -np.inf)
+    alike[usable] = (a * b).sum(axis=1)[usable] / spread[usable]
+    best = int(np.argmax(alike))
+    if alike[best] <= _ALIKE:
+        return None
+    shift = float(shifts[best])
+    if 0 < best < len(shifts) - 1 and usable[best - 1] and usable[best + 1]:
+        left, middle, right = alike[best - 1], alike[best], alike[best + 1]
+        bend = left - 2 * middle + right
+        if bend < 0:
+            shift += 0.5 * float(left - right) / float(bend)
+    return shift, float(alike[best])

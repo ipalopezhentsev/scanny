@@ -10,10 +10,10 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolyg
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from ..camera.nikon import LiveViewFrame
-from .alignment import Sighting
+from .alignment import Sighting, on_screen
 from .orientation import Orientation
 
-__all__ = ["AlignmentMarks", "LiveViewWidget"]
+__all__ = ["AlignmentMarks", "LiveViewWidget", "Scope"]
 
 _BACKDROP = QColor(24, 24, 27)
 _AF_IDLE = QColor(235, 235, 235)
@@ -39,6 +39,39 @@ _ALIGN_TARGET = QColor(255, 255, 255, 170)
 _ALIGN_OFF = QColor(250, 150, 60)
 _ALIGN_ON = QColor(80, 220, 120)
 _HALO = QColor(0, 0, 0, 150)
+# A way a knob goes no further, in the guide's close-up.
+_ENDED = QColor(214, 84, 70)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """The knob guide's close-up of the frame's centre, like a bubble level.
+
+    A turn of a knob moves the reflection a per cent or two of the frame's
+    height -- a dozen pixels on screen, too little to follow from across the
+    room. The close-up is scaled to whatever the reflection's distance from
+    the centre is, so every step fills a good part of it. Everything in it is
+    an offset from the frame's centre, across and down the sensor, in shares
+    of the frame's height, and is drawn turned and mirrored as the picture is.
+    """
+
+    #: Where the latest look put the reflection, and where it last held still.
+    now: "tuple[float, float] | None"
+    still: "tuple[float, float] | None"
+    #: The turn asked for: where it started from and where it should end.
+    start: "tuple[float, float] | None" = None
+    target: "tuple[float, float] | None" = None
+    #: The knob to turn, by number, and what one turn clockwise of each knob
+    #: found so far does, as (number, offset).
+    knob: int = 0
+    moves: "tuple[tuple[int, tuple[float, float]], ...]" = ()
+    #: Which way the knob is to be turned: clockwise positive, nought for none.
+    turns: float = 0.0
+    #: Where the reflection has held still before, oldest first.
+    trail: "tuple[tuple[float, float], ...]" = ()
+    #: The knobs that are as far as they go, by number, and which way: +1
+    #: for clockwise, -1 for anticlockwise.
+    ends: "tuple[tuple[int, float], ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -58,6 +91,16 @@ class AlignmentMarks:
     aligned: bool
     #: A few words for the badge at the top of the picture.
     badge: str = ""
+    #: The knob guide's, while it runs: where the turn asked for should take
+    #: the reflection's centre, in fractions of the whole frame, and the
+    #: number of the knob to turn; what one turn clockwise of each knob
+    #: found so far does, as (number, offset across and down in shares of
+    #: the frame's height); and the colour its badge and marks are drawn in.
+    landing: "tuple[float, float] | None" = None
+    knob: int = 0
+    guide_colour: "QColor | None" = None
+    #: The guide's close-up of the centre, drawn in a corner of the picture.
+    scope: "Scope | None" = None
 
 
 class LiveViewWidget(QWidget):
@@ -386,12 +429,180 @@ class LiveViewWidget(QWidget):
                 painter.setPen(pen)
                 painter.drawLine(QLineF(middle.x() - arm, middle.y(), middle.x() + arm, middle.y()))
                 painter.drawLine(QLineF(middle.x(), middle.y() - arm, middle.x(), middle.y() + arm))
-            if not marks.aligned:
+            if marks.landing is not None:
+                self._draw_landing(painter, marks, middle, unit)
+            elif not marks.aligned and marks.guide_colour is None:
                 self._draw_arrow(painter, middle, centre, colour)
+        if marks.scope is not None:
+            self._draw_scope(painter, marks, marks.scope)
         if marks.badge:
-            self._draw_badge(painter, marks.badge, colour if sighting is not None
-                             and sighting.found else QColor(200, 200, 205))
+            if marks.guide_colour is not None:
+                self._draw_badge(painter, marks.badge, marks.guide_colour, scale=1.7)
+            else:
+                self._draw_badge(painter, marks.badge, colour if sighting is not None
+                                 and sighting.found else QColor(200, 200, 205))
         painter.restore()
+
+    def _draw_scope(self, painter: QPainter, marks: AlignmentMarks, scope: Scope) -> None:
+        """The close-up, in the picture's bottom right-hand corner."""
+        side = min(360.0, 0.47 * min(self._target.width(), self._target.height()))
+        if side < 120:
+            return
+        box = QRectF(
+            self._target.right() - side - 12, self._target.bottom() - side - 12, side, side
+        )
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 12, 16, 205))
+        painter.drawRoundedRect(box, 10, 10)
+        painter.setClipRect(box)
+        centre = box.center()
+        radius = side / 2 - 32
+        colour = marks.guide_colour or _ALIGN_OFF
+        points = [p for p in (scope.now, scope.still, scope.start, scope.target) if p]
+        farthest = max((math.hypot(*p) for p in points), default=0.0)
+        reach = _scale_for(max(1.15 * farthest, 3 * marks.tolerance))
+        pixels = radius / reach
+
+        def at(offset: "tuple[float, float]") -> QPointF:
+            across, down = on_screen(offset[0], offset[1], self._orientation)
+            return QPointF(centre.x() + across * pixels, centre.y() + down * pixels)
+
+        # The scale: a ring at its reach and one at half, and the crosshair.
+        faint = QColor(255, 255, 255, 55)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(faint, 1))
+        painter.drawEllipse(centre, radius, radius)
+        painter.drawEllipse(centre, radius / 2, radius / 2)
+        painter.drawLine(QLineF(centre.x() - radius, centre.y(), centre.x() + radius, centre.y()))
+        painter.drawLine(QLineF(centre.x(), centre.y() - radius, centre.x(), centre.y() + radius))
+        font = QFont(painter.font())
+        font.setPixelSize(12)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor(200, 200, 205))
+        painter.drawText(
+            QRectF(box.left() + 8, box.top() + 4, side - 16, 16),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"Centre, close up: ring at {_percent_of(reach)}",
+        )
+
+        # Square is inside this: filled once the reflection is in it.
+        near = max(4.0, marks.tolerance * pixels)
+        painter.setPen(QPen(_ALIGN_ON if marks.aligned else _ALIGN_TARGET, 2))
+        if marks.aligned:
+            painter.setBrush(QColor(_ALIGN_ON.red(), _ALIGN_ON.green(), _ALIGN_ON.blue(), 110))
+        painter.drawEllipse(centre, near, near)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Which way each knob pushes it, turned either way: a tag at the
+        # rim for each, the one asked for in the guide's colour -- a compass
+        # of which knob to turn which way to send the reflection where. A
+        # way a knob goes no further is crossed out.
+        bold = QFont(font)
+        bold.setBold(True)
+        bold.setPixelSize(13)
+        painter.setFont(bold)
+        for number, move in scope.moves:
+            across, down = on_screen(move[0], move[1], self._orientation)
+            length = math.hypot(across, down)
+            if length <= 0:
+                continue
+            for way, mark in ((1.0, "↻"), (-1.0, "↺")):
+                ux, uy = way * across / length, way * down / length
+                current = number == scope.knob and scope.turns * way > 0
+                ended = (number, way) in scope.ends
+                ink = colour if current else _ENDED if ended else QColor(225, 225, 230)
+                inner = QPointF(centre.x() + ux * (radius - 14), centre.y() + uy * (radius - 14))
+                outer = QPointF(centre.x() + ux * radius, centre.y() + uy * radius)
+                painter.setPen(QPen(ink, 3 if current else 1.2))
+                painter.drawLine(QLineF(inner, outer))
+                tag_at = QPointF(centre.x() + ux * (radius + 13), centre.y() + uy * (radius + 13))
+                tag = QRectF(tag_at.x() - 15, tag_at.y() - 10, 30, 20)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(
+                    ink if current else QColor(78, 26, 24, 235) if ended else QColor(62, 62, 70, 230)
+                )
+                painter.drawRoundedRect(tag, 9, 9)
+                painter.setPen(_ink_for(ink) if current else ink)
+                painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, f"{number}{mark}")
+                if ended:
+                    painter.setPen(QPen(_ENDED, 2))
+                    painter.drawLine(QLineF(tag.bottomLeft() + QPointF(5, -4), tag.topRight() + QPointF(-5, 4)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Where it has been still before, faintly, joined up: as much of it
+        # as the close-up reaches, since it zooms in as the centre comes near.
+        trail = [p for p in scope.trail if math.hypot(*p) <= 1.1 * reach]
+        if len(trail) < len(scope.trail):
+            # From the last place out of reach on, so that what is left joins up.
+            outside = max(i for i, p in enumerate(scope.trail) if math.hypot(*p) > 1.1 * reach)
+            trail = list(scope.trail[outside + 1 :])
+        if len(trail) > 1:
+            painter.setPen(QPen(QColor(255, 255, 255, 90), 1.5))
+            painter.drawPolyline(QPolygonF([at(p) for p in trail]))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 110))
+        for point in trail[:-1]:
+            painter.drawEllipse(at(point), 2.5, 2.5)
+
+        # The turn asked for: from where it started to where it should end.
+        if scope.start is not None and scope.target is not None:
+            begin, end = at(scope.start), at(scope.target)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(colour, 2.5, Qt.PenStyle.DashLine))
+            painter.drawLine(QLineF(begin, end))
+            spot = max(7.0, near)
+            painter.setPen(QPen(colour, 3))
+            painter.drawEllipse(end, spot, spot)
+            painter.drawEllipse(end, 2.5, 2.5)
+            if scope.knob:
+                tag = QRectF(end.x() + spot * 0.7, end.y() - spot * 0.7 - 18, 18, 18)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(colour)
+                painter.drawEllipse(tag)
+                painter.setPen(_ink_for(colour))
+                painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, str(scope.knob))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Where it is: a dot where it last held still, a speck for the
+        # latest look, which jitters and jumps while a hand is on the platform.
+        if scope.now is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 150))
+            painter.drawEllipse(at(scope.now), 3.0, 3.0)
+        if scope.still is not None:
+            painter.setPen(QPen(_HALO, 2))
+            painter.setBrush(_ALIGN_ON if marks.aligned else QColor(255, 255, 255))
+            painter.drawEllipse(at(scope.still), 6.0, 6.0)
+        painter.restore()
+
+    def _draw_landing(
+        self, painter: QPainter, marks: AlignmentMarks, middle: QPointF, unit: float
+    ) -> None:
+        """Where the turn asked for should leave the reflection's centre: a
+        target there with the knob's number, and a dashed line to it."""
+        assert marks.landing is not None
+        colour = marks.guide_colour or _ALIGN_OFF
+        spot = self._on_sensor(*marks.landing)
+        pen = QPen(colour, 2, Qt.PenStyle.DashLine)
+        painter.setPen(QPen(_HALO, 4))
+        painter.drawLine(QLineF(middle, spot))
+        painter.setPen(pen)
+        painter.drawLine(QLineF(middle, spot))
+        radius = max(10.0, marks.tolerance * unit)
+        for width, ink in ((5.0, _HALO), (2.5, colour)):
+            painter.setPen(QPen(ink, width))
+            painter.drawEllipse(spot, radius, radius)
+            painter.drawEllipse(spot, radius * 0.35, radius * 0.35)
+        if marks.knob:
+            tag = QRectF(spot.x() + radius * 0.75, spot.y() - radius * 0.75 - 20, 22, 22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(colour)
+            painter.drawEllipse(tag)
+            painter.setPen(_ink_for(colour))
+            painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, str(marks.knob))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
 
     def _draw_arrow(
         self, painter: QPainter, start: QPointF, end: QPointF, colour: QColor
@@ -422,10 +633,12 @@ class LiveViewWidget(QWidget):
             painter.drawPolygon(tips)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-    def _draw_badge(self, painter: QPainter, text: str, colour: QColor) -> None:
+    def _draw_badge(
+        self, painter: QPainter, text: str, colour: QColor, scale: float = 1.25
+    ) -> None:
         """A few words at the top of the picture, on a tag of *colour*."""
         font = QFont(painter.font())
-        font.setPointSizeF(max(10.0, font.pointSizeF() * 1.25))
+        font.setPointSizeF(max(10.0, font.pointSizeF() * scale))
         font.setBold(True)
         painter.setFont(font)
         metrics = painter.fontMetrics()
@@ -726,6 +939,20 @@ def _rect_between(
         abs(other[0] - one[0]),
         abs(other[1] - one[1]),
     )
+
+
+def _scale_for(share: float) -> float:
+    """The close-up's reach: the first of 0.2, 0.5, 1, 2, 5... per cent
+    that is at least *share*."""
+    for step in (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5):
+        if share <= step:
+            return step
+    return 1.0
+
+
+def _percent_of(share: float) -> str:
+    value = 100.0 * share
+    return f"{value:g}% of the height"
 
 
 def _ink_for(colour: QColor) -> QColor:

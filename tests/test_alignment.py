@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 from PySide6.QtCore import QBuffer, QByteArray, QSettings
@@ -16,6 +18,7 @@ from scanny.ui.alignment import (
     Result,
     Rings,
     Sighting,
+    Steady,
     advise,
     find_rings,
 )
@@ -233,6 +236,76 @@ def test_a_last_centre_with_nothing_round_it_is_not_held_on_to():
     assert (rings.x, rings.y) == pytest.approx((420.0, 150.0), abs=0.4)
 
 
+def _barrel(cx: float = 330.0, cy: float = 211.0, seed: int = 1) -> np.ndarray:
+    """A lens front lit from the left, as a real one on a copy stand is.
+
+    The far side of every ring is a thirtieth as bright as the near side,
+    and the barrel between the rings is ribbed and grainy -- grain that is
+    lit with the rest, so it is strongest where the rings are.
+    """
+    rng = np.random.default_rng(seed)
+    ys, xs = np.mgrid[0:424, 0:640].astype(np.float64)
+    r = np.hypot(xs - cx, ys - cy)
+    light = 0.03 + 0.97 * (0.5 - 0.5 * np.cos(np.arctan2(ys - cy, xs - cx)))
+
+    def edge(radius: float, step: float) -> np.ndarray:
+        return step / (1 + np.exp(-(r - radius) / 1.2))
+
+    rings = (
+        edge(167, 25) - edge(175, 10) + edge(192, 18)
+        - edge(199, 12) + edge(205, 10) + edge(217, 15)
+    )
+    ribs = ((r > 175) & (r < 240)) * 4 * np.sin(2 * np.pi * r / 3.3)
+    picture = 8.0 + light * (rings + ribs + 8.0 * rng.normal(0, 1, r.shape))
+    return np.clip(picture + rng.normal(0, 1.0, r.shape), 0, 255).astype(np.float32)
+
+
+@pytest.mark.parametrize("off", [0.0, 6.0, 12.0])
+def test_a_lens_lit_from_one_side_is_followed_to_its_own_centre(off):
+    """Not to one held a few pixels out, with only one side of its rings.
+
+    On a real lens the rings were drawn ten pixels left of the real ones --
+    touching them on the left, inside them everywhere else -- and inside
+    the tolerance, so the platform was called square when it was not.
+    """
+    near = (330.0 - off, 211.0)
+    for seed in range(4):
+        rings = find_rings(_green(_jpeg(_barrel(seed=seed), 75)), near=near)
+        assert rings.found, f"look {seed}"
+        assert len(rings.radii) >= 5, "every ring goes round about the right centre"
+        near = (rings.x, rings.y)
+    assert near == pytest.approx((330.0, 211.0), abs=0.4)
+
+
+def test_a_still_lens_followed_look_after_look_holds_still():
+    """Fresh grain in every look, and the centre stays put to a fraction of a pixel."""
+    near, seen = (330.0, 211.0), []
+    for seed in range(6):
+        rings = find_rings(_green(_jpeg(_barrel(seed=10 + seed), 75)), near=near)
+        near = (rings.x, rings.y)
+        seen.append(near)
+    xs, ys = zip(*seen)
+    assert max(xs) - min(xs) < 0.5 and max(ys) - min(ys) < 0.5, seen
+
+
+@pytest.mark.parametrize("step", [0.5, 3.0])
+def test_a_lens_lit_from_one_side_is_followed_as_it_moves(step):
+    """A knob being turned: the centre goes with the rings, look by look.
+
+    Lit from one side, the lit side of every ring lines up nearly as well
+    from where the centre was as from where it is now, and the centre
+    stayed behind: the rings were drawn where the reflection had been
+    before the platform was tilted, touching the real ones on one side.
+    """
+    near = (330.0, 211.0)
+    for look in range(1, 13):
+        cx = 330.0 + step * look
+        rings = find_rings(_green(_jpeg(_barrel(cx=cx, seed=look), 75)), near=near)
+        assert rings.found
+        assert (rings.x, rings.y) == pytest.approx((cx, 211.0), abs=0.4), f"look {look}"
+        near = (rings.x, rings.y)
+
+
 def test_a_blank_picture_says_nothing_and_does_not_fail():
     for pixels in (np.zeros((424, 640), np.float32), np.full((424, 640), 128.0, np.float32)):
         assert not find_rings(pixels).found
@@ -428,6 +501,101 @@ def test_no_rings_says_what_to_look_for():
     advice = advise(Sighting(False, 0.3, 0.3, (), 1.5), 0.005)
     assert not advice.aligned and advice.headline == "No reflection found"
     assert advise(None, 0.005) == Advice(False, "", "")
+
+
+# -- holding what is drawn steady ----------------------------------------------
+
+
+def _wobbling(count, *, x=0.55, y=0.45, seed=4, start=0.0, every=0.2):
+    """Looks at a still reflection the way live view gave them: the centre
+    wobbling a little, and hopping 1.7 pixels of 424 whenever the faint
+    inner ring was missed, with every radius a little bigger then."""
+    rng = np.random.default_rng(seed)
+    looks = []
+    for n in range(count):
+        missed = rng.random() < 0.25
+        hop = 0.004 if missed else 0.0
+        radii = (0.118, 0.283, 0.349, 0.648, 0.679, 0.728)
+        if missed:
+            radii = tuple(r + hop for r in radii[1:])
+        looks.append(
+            (
+                start + n * every,
+                Sighting(
+                    True,
+                    x + (hop + rng.normal(0, 0.0007)) / 1.5,
+                    y + rng.normal(0, 0.0007),
+                    radii,
+                    1.5,
+                    33.0,
+                ),
+            )
+        )
+    return looks
+
+
+def test_a_still_reflection_is_drawn_still_with_the_same_rings():
+    steady = Steady()
+    drawn = [steady.add(t, look) for t, look in _wobbling(40)]
+    settled = drawn[10:]
+    steps = [
+        math.hypot((a.x - b.x) * 1.5, a.y - b.y) for a, b in zip(settled, settled[1:])
+    ]
+    raw = [look for _, look in _wobbling(40)][10:]
+    raw_steps = [math.hypot((a.x - b.x) * 1.5, a.y - b.y) for a, b in zip(raw, raw[1:])]
+    assert max(steps) < 0.0005 < max(raw_steps)
+    # Every ring, the faint one too, all the while.
+    assert {len(look.radii) for look in settled} == {6}
+
+
+def test_a_reflection_that_moves_is_drawn_where_it_went_at_once():
+    steady = Steady()
+    for t, look in _wobbling(15):
+        steady.add(t, look)
+    moved = Sighting(True, 0.55 + 0.012 / 1.5, 0.45, (0.3, 0.6), 1.5, 33.0)
+    # One look out could be just that; the next one there says it moved.
+    held = steady.add(3.0, moved)
+    assert abs(held.x - 0.55) < 0.002
+    again = steady.add(3.2, moved)
+    assert again.x == pytest.approx(moved.x) and again.radii == pytest.approx(moved.radii)
+
+
+def test_one_stray_look_does_not_throw_away_the_rest():
+    steady = Steady()
+    looks = _wobbling(20)
+    for t, look in looks[:15]:
+        before = steady.add(t, look)
+    stray = Sighting(True, 0.55 + 0.008 / 1.5, 0.45, (0.3, 0.6), 1.5, 33.0)
+    steady.add(3.0, stray)
+    after = steady.add(*looks[16])
+    assert math.hypot((after.x - before.x) * 1.5, after.y - before.y) < 0.0005
+
+
+def test_a_reflection_creeping_slowly_is_followed_within_a_second():
+    steady = Steady()
+    for t, look in _wobbling(15):
+        steady.add(t, look)
+    # Creeping down at half a per cent of the height a second.
+    drawn = None
+    for n in range(10):
+        t = 3.0 + 0.2 * n
+        drawn = steady.add(t, Sighting(True, 0.55, 0.45 + 0.005 * (t - 2.8), (0.3, 0.6), 1.5))
+    assert drawn is not None
+    assert abs(drawn.y - (0.45 + 0.005 * (4.8 - 2.8))) < 0.004
+
+
+def test_a_look_without_rings_draws_none_and_forgets_nothing():
+    steady = Steady()
+    looks = _wobbling(20)
+    for t, look in looks[:15]:
+        steady.add(t, look)
+    before = steady.add(*looks[15])
+    hidden = Sighting(False, 0.2, 0.7, (), 1.5)
+    assert steady.add(3.2, hidden) is hidden
+    after = steady.add(3.4, looks[16][1])
+    assert math.hypot((after.x - before.x) * 1.5, after.y - before.y) < 0.0005
+    steady.reset()
+    assert steady.add(4.0, looks[17][1]) == looks[17][1]
 
 
 # -- the whole thing, through the worker -------------------------------------
@@ -738,7 +906,9 @@ def test_square_shows_green_and_off_centre_says_what_to_do(window):
     assert marks is not None and not marks.aligned
     window.view.repaint()
 
-    window._on_alignment_seen(Sighting(True, 0.5008, 0.4996, (0.2, 0.3), 1.5))
+    # Seen there twice: one look far from the rest could be just that one.
+    for _ in range(2):
+        window._on_alignment_seen(Sighting(True, 0.5008, 0.4996, (0.2, 0.3), 1.5))
     assert window.align_result.text().startswith("Square")
     assert "#2e9e4f" in window.align_result.styleSheet()
     assert window.view.alignment.aligned

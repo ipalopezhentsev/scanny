@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import math
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -19,7 +22,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -46,11 +49,13 @@ from PySide6.QtWidgets import (
 
 from ..camera.nikon import NikonCamera, Setting
 from .activity import ActivityLog, ActivityWindow
-from .alignment import DEFAULT_TOLERANCE, TOLERANCE_RANGE, advise
+from .alignment import DEFAULT_TOLERANCE, TOLERANCE_RANGE, Steady, advise, on_screen
 from .aperture import DEFAULT_STOPS, MOST_STOPS, STOP_NAMES
 from .histogram import HistogramWidget
 from .integration import DEFAULT_FRAMES, MAX_FRAMES, MIN_FRAMES, source_fps
-from .liveview import AlignmentMarks, LiveViewWidget
+from .knobdial import FIND, SQUARE, STUCK, TURN, KnobDial
+from .knobs import KnobGuide, Knobs, Travel
+from .liveview import AlignmentMarks, LiveViewWidget, Scope
 from .naming import DEFAULT_PREFIX, MAX_NUMBER, format_name
 from .navigator import NavigatorWidget
 from .orientation import Orientation
@@ -91,6 +96,16 @@ def _stored_int(
     except (TypeError, ValueError):
         return default
     return value if low <= value <= high else default
+
+
+#: Arrows for the eight ways round, anticlockwise from pointing right.
+_ARROWS = "→↗↑↖←↙↓↘"
+
+
+def _arrow(across: float, down: float) -> str:
+    """The arrow nearest the way (*across*, *down*) points on screen."""
+    angle = math.atan2(-down, across)
+    return _ARROWS[round(angle / (math.pi / 4)) % 8]
 
 
 def _yes(on: bool) -> str:
@@ -349,7 +364,20 @@ class MainWindow(QMainWindow):
         # is following the rings rather than focusing on them).
         self._aligning = False
         self._sighting = None
+        # The looks pooled into what is drawn; see alignment.Steady.
+        self._steady_sighting = Steady()
         self._align_progress = ""
+        # The knob guide while it runs, and what the knobs were last found
+        # to do -- kept between runs, until a knob goes the wrong way.
+        self._guide: "KnobGuide | None" = None
+        self._knobs = self._stored_knobs()
+        # And where the knobs were found to stop: kept from one run of the
+        # guide to the next, but not past this program's.
+        self._knob_travel = Travel()
+        # Since when it has been waiting for a still reflection, and when
+        # that was last written down; see _note_guide_waiting.
+        self._guide_waiting_since: "float | None" = None
+        self._guide_noted_at: "float | None" = None
 
         self._build_ui()
         self._restore_geometry()
@@ -1512,9 +1540,244 @@ class MainWindow(QMainWindow):
         self.align_refocus_button.clicked.connect(self.requestAlignmentRefocus)
         buttons.addWidget(self.align_refocus_button)
         column.addLayout(buttons)
+        column.addWidget(self._build_knob_guide())
 
         self._show_alignment()
         return box
+
+    def _build_knob_guide(self) -> QWidget:
+        """The knob guide: which of the platform's three knobs to turn, which
+        way and how far, drawn big enough to read with a hand on the knob.
+        See :mod:`scanny.ui.knobs`."""
+        panel = QWidget()
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, 4, 0, 0)
+        column.setSpacing(4)
+
+        self.knob_button = QPushButton("Guide me through the knobs")
+        self.knob_button.setToolTip(
+            "For a platform standing on three knobs. Number them 1, 2 and 3 "
+            "-- any order, as long as it stays the same.\n\n"
+            "The first time, each knob is turned clockwise (seen from above) "
+            "in turn, to find which way it moves the reflection and how far. "
+            "That is kept. Then it says which knob to turn, which way and how "
+            "far; after each turn take your hand off the platform and wait: "
+            "it measures where the reflection went once it holds still, and "
+            "says the next.\n\n"
+            "A knob that moves the reflection the wrong way -- the platform "
+            "turned round under the camera -- has the knobs found again. A "
+            "knob that will not turn as far as asked is left be that way, and "
+            "the other two make up for it."
+        )
+        self.knob_button.clicked.connect(self._toggle_knob_guide)
+        column.addWidget(self.knob_button)
+
+        self.knob_dial = KnobDial()
+        self.knob_dial.setToolTip(
+            "The knob to turn, as seen from above: one ring round it for each "
+            "whole turn, and the arc for the rest of a turn, from twelve "
+            "o'clock the way the arrow points. Blue turns find what a knob "
+            "does; orange ones bring the reflection in."
+        )
+        column.addWidget(self.knob_dial)
+
+        self.knob_headline = WrappedLabel("")
+        self.knob_headline.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.knob_headline.setStyleSheet("font-size: 16px; font-weight: 700;")
+        column.addWidget(self.knob_headline)
+
+        self.knob_detail = WrappedLabel("")
+        self.knob_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column.addWidget(self.knob_detail)
+
+        self.knob_notice = WrappedLabel("")
+        self.knob_notice.setStyleSheet(
+            "background: #e8962e; color: #141418; padding: 4px; border-radius: 4px;"
+        )
+        column.addWidget(self.knob_notice)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        self.knob_done_button = QPushButton("Done turning")
+        self.knob_done_button.setToolTip(
+            "The knob has been turned: measure as soon as the reflection holds "
+            "still, rather than waiting to be sure the turn is finished."
+        )
+        self.knob_done_button.clicked.connect(self._on_knob_done)
+        row.addWidget(self.knob_done_button, 1)
+        self.knob_stuck_button = QPushButton("Won't turn further")
+        self.knob_stuck_button.setToolTip(
+            "The knob is at the end of its thread and will not turn as far as "
+            "asked. Where it stopped is measured, and from then on it is left "
+            "be that way: turning the other two the other way tilts the "
+            "platform just the same, raising or lowering all of it instead."
+        )
+        self.knob_stuck_button.clicked.connect(self._on_knob_stuck)
+        row.addWidget(self.knob_stuck_button, 1)
+        column.addLayout(row)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        self.knob_carry_on_button = QPushButton("Carry on")
+        self.knob_carry_on_button.setToolTip(
+            "It was the wrong knob, or the wrong way -- the platform was not "
+            "turned round. Go on with the knobs as they were found."
+        )
+        self.knob_carry_on_button.clicked.connect(self._on_knob_carry_on)
+        row.addWidget(self.knob_carry_on_button, 1)
+        self.knob_again_button = QPushButton("Find the knobs again")
+        self.knob_again_button.setToolTip(
+            "Forget which way each knob moves the reflection, and find it again "
+            "by turning each in turn -- after turning the platform round, say."
+        )
+        self.knob_again_button.clicked.connect(self._on_knobs_again)
+        row.addWidget(self.knob_again_button, 1)
+        column.addLayout(row)
+
+        self.knob_limits_button = QPushButton("Forget where the knobs stop")
+        self.knob_limits_button.setToolTip(
+            "Ask any knob to turn as far as it needs again: one said to go no "
+            "further turned out to turn after all, or something was packed "
+            "under a post."
+        )
+        self.knob_limits_button.clicked.connect(self._on_knob_limits_forgotten)
+        column.addWidget(self.knob_limits_button)
+
+        self.knob_summary = WrappedLabel("")
+        self.knob_summary.setStyleSheet("color: #888; font-size: 11px;")
+        column.addWidget(self.knob_summary)
+        return panel
+
+    # -- the knob guide -----------------------------------------------------
+
+    @staticmethod
+    def _stored_knobs() -> Knobs:
+        """What the knobs were last found to do, or nothing known."""
+        raw = QSettings().value("alignment/knobs", "")
+        try:
+            return Knobs.from_dict(json.loads(raw)) if raw else Knobs()
+        except (TypeError, ValueError):
+            return Knobs()
+
+    def _keep_knobs(self, knobs: Knobs) -> None:
+        if knobs != self._knobs:
+            self._knobs = knobs
+            QSettings().setValue("alignment/knobs", json.dumps(knobs.to_dict()))
+
+    def _toggle_knob_guide(self) -> None:
+        if self._guide is not None:
+            self._stop_knob_guide("Knob guide stopped")
+            return
+        if not self._aligning or self._align_progress:
+            return
+        self._guide = KnobGuide(
+            self._knobs, self.align_tolerance.value() / 100.0, self._knob_travel
+        )
+        self.activity.add(
+            "Knob guide started"
+            + (
+                ", with the knobs as found before"
+                if self._knobs.complete
+                else ": finding what each knob does first"
+            ),
+            "status",
+        )
+        self._show_alignment()
+
+    def _stop_knob_guide(self, why: str = "") -> None:
+        if self._guide is None:
+            return
+        self._guide = None
+        if why:
+            self.activity.add(why, "status")
+        self._show_alignment()
+
+    def _on_knob_done(self) -> None:
+        if self._guide is not None:
+            self._guide.done()
+            self._show_alignment()
+
+    def _on_knob_stuck(self) -> None:
+        if self._guide is not None:
+            self._guide.cannot_turn()
+            self._show_alignment()
+
+    def _on_knob_limits_forgotten(self) -> None:
+        if self._guide is not None:
+            self._guide.forget_limits()
+            self._take_guide_news()
+        else:
+            self._knob_travel = Travel()
+        self._show_alignment()
+
+    def _on_knob_carry_on(self) -> None:
+        if self._guide is not None:
+            self._guide.carry_on()
+            self._take_guide_news()
+            self._show_alignment()
+
+    def _on_knobs_again(self) -> None:
+        if self._guide is not None:
+            self._guide.identify_again()
+            self._take_guide_news()
+        else:
+            self._keep_knobs(self._knobs.forgotten())
+        self._show_alignment()
+
+    def _note_guide_waiting(self, guide: KnobGuide, now: float) -> None:
+        """Into the activity log every so often while the guide waits for a
+        still reflection that does not come: why it is not still, the noise
+        it judges by and how often it is looked at -- for finding out
+        afterwards what kept it waiting."""
+        waiting = guide.step is None and guide.phase != "square"
+        if not waiting or not guide.watch.why_not:
+            self._guide_waiting_since = None
+            return
+        since = self._guide_waiting_since
+        if since is None:
+            self._guide_waiting_since = since = now
+        noted = self._guide_noted_at
+        if now - since < 15.0 or (noted is not None and now - noted < 15.0):
+            return
+        self._guide_noted_at = now
+        across, down = guide.watch.noise_xy
+        self.activity.add(
+            f"Knobs: still waiting for the reflection to hold still: "
+            f"{guide.watch.why_not}; noise {100 * across:.2f}% across, "
+            f"{100 * down:.2f}% down; {guide.watch.rate:.1f} looks a second"
+        )
+
+    def _take_guide_news(self) -> None:
+        """What the guide had to say, into the activity log; and what it
+        knows of the knobs, kept."""
+        guide = self._guide
+        if guide is None:
+            return
+        for kind, text in guide.news:
+            loud = kind in ("step", "square", "warning", "found")
+            self.activity.add(f"Knobs: {text}", "status" if loud else "")
+        guide.news.clear()
+        self._keep_knobs(guide.knobs)
+        self._knob_travel = guide.travel
+
+    def _knob_summary(self, knobs: Knobs, travel: Travel) -> str:
+        """What a turn clockwise of each knob does, the way the picture
+        shows, and which are as far as they go."""
+        ends = "".join(
+            f" Knob {knob + 1} is as far {'clockwise' if way > 0 else 'anticlockwise'} "
+            "as it goes."
+            for knob, way in travel.ends()
+        )
+        if not knobs.found:
+            return "Not known yet what the knobs do." + ends
+        parts = []
+        for number, move in enumerate(knobs.vectors, start=1):
+            if move is None:
+                parts.append(f"{number} not found yet")
+                continue
+            across, down = on_screen(*move, self._orientation)
+            parts.append(f"{number} {_arrow(across, down)} {100 * math.hypot(*move):.1f}%")
+        return "A turn clockwise moves the reflection: " + ", ".join(parts) + "." + ends
 
     @staticmethod
     def _stored_tolerance() -> float:
@@ -1528,6 +1791,8 @@ class MainWindow(QMainWindow):
 
     def _on_tolerance_changed(self, value: float) -> None:
         QSettings().setValue("alignment/tolerance", float(value))
+        if self._guide is not None:
+            self._guide.set_tolerance(float(value) / 100.0)
         self._show_alignment()
 
     def _toggle_alignment(self) -> None:
@@ -1544,13 +1809,27 @@ class MainWindow(QMainWindow):
     def _on_alignment_changed(self, running: bool) -> None:
         self._aligning = running
         self._sighting = None
+        self._steady_sighting.reset()
         if not running:
             self._align_progress = ""
+            self._stop_knob_guide("Knob guide stopped with the alignment")
         self._show_alignment()
 
     @Slot(object)
     def _on_alignment_seen(self, sighting) -> None:
-        self._sighting = sighting
+        now = time.monotonic()
+        # Drawn and said steady: each look wobbles, and finds a faint ring
+        # one time and not the next, while the lens stands still.
+        self._sighting = self._steady_sighting.add(now, sighting)
+        guide = self._guide
+        # Looks taken while focus is being walked are of a reflection going
+        # soft and sharp, not of a platform being turned. The guide has the
+        # looks as they come: it judges stillness and noise from them.
+        if guide is not None and sighting is not None and not self._align_progress:
+            across, down = sighting.offset
+            guide.see(now, sighting.found, across, down, sighting.score)
+            self._take_guide_news()
+            self._note_guide_waiting(guide, now)
         self._show_alignment()
 
     @Slot(str)
@@ -1568,6 +1847,7 @@ class MainWindow(QMainWindow):
                 label.setText("")
             self.align_result.setStyleSheet("")
             self.view.set_alignment(None)
+            self._show_knob_guide(False, False)
             return
         tolerance = self.align_tolerance.value() / 100.0
         sighting = self._sighting
@@ -1601,8 +1881,129 @@ class MainWindow(QMainWindow):
         badge = headline
         if focusing:
             badge = "Focusing on the reflection" + (f" -- {headline}" if found else "...")
-        self.view.set_alignment(
-            AlignmentMarks(sighting, tolerance, advice.aligned, badge)
+        marks = AlignmentMarks(sighting, tolerance, advice.aligned, badge)
+        self.align_action.setVisible(self._guide is None)
+        if self._guide is not None:
+            # The guide says what to do; the sides to lower would only argue.
+            self.align_action.setText("")
+            marks = self._guide_marks(marks)
+        self.view.set_alignment(marks)
+        self._show_knob_guide(running, focusing)
+
+    def _show_knob_guide(self, running: bool, focusing: bool) -> None:
+        """The knob guide's part of the panel: the dial and what to do."""
+        guide = self._guide
+        self.knob_button.setText("Stop guiding" if guide else "Guide me through the knobs")
+        self.knob_button.setEnabled(running and (guide is not None or not focusing))
+        for widget in (
+            self.knob_dial,
+            self.knob_headline,
+            self.knob_detail,
+            self.knob_done_button,
+            self.knob_stuck_button,
+            self.knob_again_button,
+        ):
+            widget.setVisible(guide is not None)
+        self.knob_carry_on_button.setVisible(guide is not None and guide.can_carry_on)
+        self.knob_notice.setVisible(guide is not None and bool(guide.notice))
+        travel = guide.travel if guide else self._knob_travel
+        self.knob_limits_button.setVisible(guide is not None and travel.limited)
+        self.knob_summary.setVisible(guide is not None or self._knobs.found > 0)
+        self.knob_summary.setText(
+            self._knob_summary(guide.knobs if guide else self._knobs, travel)
+        )
+        if guide is None:
+            return
+        step = guide.step
+        if step is not None:
+            self.knob_dial.show_turn(
+                step.knob + 1,
+                step.turns,
+                # In colour all the while it is turned, so how far stays in
+                # sight; greyed once it is said to go no further.
+                QColor(150, 150, 158)
+                if guide.stopping
+                else FIND if step.purpose == "identify" else TURN,
+            )
+        elif guide.phase == "square":
+            self.knob_dial.show_square()
+        else:
+            self.knob_dial.clear()
+        colour = self._guide_colour(guide)
+        self.knob_headline.setStyleSheet(
+            f"font-size: 16px; font-weight: 700; color: {colour.name()};"
+            if step is not None or guide.phase in ("square", "stuck")
+            else "font-size: 16px; font-weight: 700;"
+        )
+        self.knob_headline.setText(guide.headline)
+        detail = guide.detail
+        if guide.measuring and guide.held > 0:
+            detail += f" Still for {guide.held:.0f} of {guide.patience:.0f} s."
+        # Why it is not still, only while nobody should be moving it: not
+        # still is what a knob being turned is, and saying so only hurries.
+        waiting = (step is None and guide.phase not in ("square", "stuck")) or (
+            guide.awaited and guide.held <= 0
+        )
+        if waiting and guide.watch.why_not:
+            detail += f"\nNot still yet: {guide.watch.why_not}."
+        self.knob_detail.setText(detail)
+        self.knob_notice.setText(guide.notice)
+        self.knob_done_button.setEnabled(step is not None and not guide.stopping)
+        self.knob_stuck_button.setEnabled(step is not None and not guide.stopping)
+        self.knob_stuck_button.setText(
+            f"Knob {step.knob + 1} won't turn further" if step is not None else "Won't turn further"
+        )
+
+    @staticmethod
+    def _guide_colour(guide: KnobGuide):
+        step = guide.step
+        if step is not None:
+            return FIND if step.purpose == "identify" else TURN
+        if guide.phase == "stuck":
+            return STUCK
+        return SQUARE if guide.phase == "square" else QColor(200, 200, 205)
+
+    def _guide_marks(self, marks: AlignmentMarks) -> AlignmentMarks:
+        """The picture's marks with the guide's on them: its words in the
+        badge, where the turn asked for should take the reflection, and
+        which way each knob moves it."""
+        guide = self._guide
+        assert guide is not None
+        sighting = marks.sighting
+        landing = None
+        step = guide.step
+        target = guide.target
+        if step is not None and target is not None and sighting is not None:
+            aspect = sighting.aspect or 1.5
+            landing = (0.5 + target[0] / aspect, 0.5 + target[1])
+        moves = tuple(
+            (number, move)
+            for number, move in enumerate(guide.knobs.vectors, start=1)
+            if move is not None
+        )
+        knob = step.knob + 1 if step is not None else 0
+        start = guide.trail[-1] if step is not None and guide.trail else None
+        scope = Scope(
+            now=sighting.offset if sighting is not None and sighting.found else None,
+            still=guide.position,
+            start=start if target is not None else None,
+            target=target,
+            knob=knob,
+            moves=moves,
+            turns=step.turns if step is not None else 0.0,
+            trail=tuple(guide.trail),
+            ends=tuple((k + 1, way) for k, way in guide.travel.ends()),
+        )
+        return replace(
+            marks,
+            badge=guide.headline,
+            landing=landing,
+            knob=knob,
+            guide_colour=self._guide_colour(guide),
+            scope=scope,
+            # The close-up says square for the guide: within the tolerance
+            # where it last held still, not wherever the latest look jumped.
+            aligned=guide.phase == "square",
         )
 
     # -- drawing and showing them ------------------------------------------
